@@ -1,0 +1,6 @@
+{
+  "name": "Vees Square — Interactive Mathematics Learning Platform",
+  "description": "Making Mathematics Interactive, Visual and Enjoyable for Classes 1 to 10 with timestamp-triggered video activities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
