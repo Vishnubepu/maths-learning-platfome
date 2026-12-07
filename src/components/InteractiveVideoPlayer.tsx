@@ -39,6 +39,11 @@ interface InteractiveVideoPlayerProps {
   initialPositionSeconds?: number;
   initialCompletedIds?: string[];
   isAuthenticated?: boolean;
+  previewMode?: boolean;
+  onPreviewSubmitAnswer?: (
+    interaction: VideoLessonInteraction,
+    submittedAnswer: unknown
+  ) => Promise<ActivitySubmissionFeedback>;
   onProgressUpdated?: (data: {
     completedIds: string[];
     xpTotal?: number;
@@ -58,6 +63,8 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
   initialPositionSeconds = 0,
   initialCompletedIds = EMPTY_IDS,
   isAuthenticated = false,
+  previewMode = false,
+  onPreviewSubmitAnswer,
   onProgressUpdated,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -74,7 +81,7 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
   const [seekNotice, setSeekNotice] = useState<string | null>(null);
   const [lessonCompletedBanner, setLessonCompletedBanner] = useState(false);
 
-  // Sync props only when switching lessons
+  // Sync props when switching lessons or updating preview duration
   useEffect(() => {
     setEngineState('NOT_STARTED');
     setCurrentTime(initialPositionSeconds);
@@ -88,7 +95,13 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
       videoRef.current.currentTime = initialPositionSeconds;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lessonId]);
+  }, [lessonId, videoUrl]);
+
+  useEffect(() => {
+    if (durationSeconds > 0) {
+      setDuration(durationSeconds);
+    }
+  }, [durationSeconds]);
 
   const sortedInteractions = useMemo(
     () => [...interactions].sort((a, b) => a.timestampSeconds - b.timestampSeconds),
@@ -102,7 +115,7 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
 
   const persistProgress = useCallback(
     async (pos: number, completed = false) => {
-      if (!isAuthenticated) return;
+      if (previewMode || !isAuthenticated) return;
       try {
         await apiFetch(`/api/lessons/${lessonId}/progress`, {
           method: 'POST',
@@ -112,7 +125,7 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
         // Non-blocking background sync
       }
     },
-    [isAuthenticated, lessonId]
+    [isAuthenticated, lessonId, previewMode]
   );
 
   const handlePlayToggle = async () => {
@@ -212,13 +225,16 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
     }
     setEngineState((s) => transitionVideoEngine(s, { type: 'SUBMIT_ANSWER' }));
 
-    const res = await apiFetch<ActivitySubmissionFeedback>(
-      `/api/lessons/${lessonId}/interactions/${activeInteraction.id}/submit`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ submittedAnswer }),
-      }
-    );
+    const res =
+      previewMode && onPreviewSubmitAnswer
+        ? await onPreviewSubmitAnswer(activeInteraction, submittedAnswer)
+        : await apiFetch<ActivitySubmissionFeedback>(
+            `/api/lessons/${lessonId}/interactions/${activeInteraction.id}/submit`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ submittedAnswer }),
+            }
+          );
 
     if (res.isCorrect || !res.canRetry) {
       const nextCompleted = completedIds.includes(activeInteraction.id)
@@ -461,6 +477,26 @@ export const InteractiveVideoPlayer: React.FC<InteractiveVideoPlayerProps> = ({
               >
                 {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
               </button>
+              {previewMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (videoRef.current) {
+                      videoRef.current.pause();
+                      videoRef.current.currentTime = 0;
+                    }
+                    setCurrentTime(0);
+                    setCompletedIds([]);
+                    setSessionTriggeredIds([]);
+                    setActiveInteraction(null);
+                    setLessonCompletedBanner(false);
+                    setEngineState('NOT_STARTED');
+                  }}
+                  className="rounded-lg border border-white/20 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Reset Preview
+                </button>
+              )}
               <button
                 type="button"
                 onClick={toggleFullscreen}

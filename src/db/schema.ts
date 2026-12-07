@@ -20,6 +20,16 @@ export const roles = pgTable('roles', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// 1b. Admin Categories (Granular RBAC Permission Groups)
+export const adminCategories = pgTable('admin_categories', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  name: text('name').notNull().unique(),
+  description: text('description').notNull(),
+  permissions: jsonb('permissions').$type<string[]>().notNull().default([]),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 // 2. Curricula
 export const curricula = pgTable('curricula', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -63,6 +73,7 @@ export const profiles = pgTable(
     fullName: text('full_name').notNull(),
     roleId: uuid('role_id').references(() => roles.id),
     roleName: text('role_name').notNull().default('student'),
+    adminCategoryId: uuid('admin_category_id').references(() => adminCategories.id, { onDelete: 'set null' }),
     classNumber: integer('class_number').default(6),
     selectedClassId: uuid('selected_class_id').references(() => classes.id),
     curriculumId: uuid('curriculum_id').references(() => curricula.id),
@@ -80,6 +91,7 @@ export const profiles = pgTable(
   (table) => [
     index('profiles_role_idx').on(table.roleName),
     index('profiles_selected_class_idx').on(table.selectedClassId),
+    index('profiles_admin_category_idx').on(table.adminCategoryId),
   ]
 );
 
@@ -122,6 +134,10 @@ export const chapters = pgTable(
       .notNull(),
     title: text('title').notNull(),
     description: text('description').notNull(),
+    thumbnailUrl: text('thumbnail_url')
+      .default('/src/assets/images/class_middle_puzzles_1796469964022.jpg')
+      .notNull(),
+    isPublished: boolean('is_published').default(true).notNull(),
     sortOrder: integer('sort_order').default(0).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
@@ -138,6 +154,7 @@ export const subtopics = pgTable(
       .notNull(),
     title: text('title').notNull(),
     description: text('description').notNull(),
+    isPublished: boolean('is_published').default(true).notNull(),
     sortOrder: integer('sort_order').default(0).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
@@ -182,6 +199,8 @@ export const videos = pgTable(
     thumbnailUrl: text('thumbnail_url').notNull(),
     durationSeconds: integer('duration_seconds').default(45).notNull(),
     processingStatus: text('processing_status').default('ready').notNull(),
+    isFreeDemo: boolean('is_free_demo').default(false).notNull(),
+    sortOrder: integer('sort_order').default(0).notNull(),
     isPublished: boolean('is_published').default(true).notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
@@ -606,6 +625,17 @@ export const contactInquiries = pgTable('contact_inquiries', {
   message: text('message').notNull(),
   status: text('status').default('new').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// 28. Website Control Center Settings
+export const websiteSettings = pgTable('website_settings', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  sectionKey: text('section_key').notNull().unique(),
+  label: text('label').notNull(),
+  description: text('description').notNull(),
+  isEnabled: boolean('is_enabled').default(true).notNull(),
+  updatedBy: uuid('updated_by').references(() => profiles.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 // Relations

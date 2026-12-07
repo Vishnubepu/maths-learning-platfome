@@ -22,10 +22,12 @@ interface DemoLessonBundle {
 export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
   const { user } = useAuth();
   const [demoBundle, setDemoBundle] = useState<DemoLessonBundle | null>(null);
+  const [demoLoading, setDemoLoading] = useState(true);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   useEffect(() => {
     let mounted = true;
+    setDemoLoading(true);
     (async () => {
       try {
         const demoPtr = await apiFetch<{ lessonId: string }>('/api/public/demo-lesson');
@@ -33,7 +35,9 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
         const lessonData = await apiFetch<DemoLessonBundle>(`/api/lessons/${demoPtr.lessonId}`);
         if (mounted) setDemoBundle(lessonData);
       } catch {
-        // Handled cleanly in below-fold preview
+        if (mounted) setDemoBundle(null);
+      } finally {
+        if (mounted) setDemoLoading(false);
       }
     })();
     return () => {
@@ -75,17 +79,17 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
                 <button
                   type="button"
                   onClick={() => onNavigate(primaryCtaTarget)}
-                  className="inline-flex items-center justify-center rounded-xl bg-[#5269F5] px-7 py-3.5 text-sm font-semibold text-white shadow-[0_12px_24px_-8px_rgba(82,105,245,0.55)] hover:bg-[#4157E3] hover:-translate-y-0.5 transition-all duration-150 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center justify-center rounded-xl bg-[#5269F5] px-7 py-3.5 text-sm font-semibold text-white shadow-[0_12px_24px_-8px_rgba(82,105,245,0.55)] hover:bg-[#4157E3] hover:-translate-y-0.5 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Start Learning
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => onNavigate('/courses')}
-                  className="group inline-flex items-center gap-1.5 text-sm font-semibold text-[#171827] hover:text-[#5269F5] transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => onNavigate('/subscriptions')}
+                  className="group inline-flex items-center gap-1.5 text-sm font-semibold text-[#171827] hover:text-[#5269F5] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <span>Explore Courses</span>
+                  <span>View Class Plans</span>
                   <ArrowRight
                     className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5"
                     aria-hidden="true"
@@ -145,15 +149,16 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
               Try a Live Checkpoint Lesson
             </h2>
             <p className="mt-1.5 max-w-xl text-sm text-[#5B5E76]">
-              Press Play or select a checkpoint along the timeline to see how Vees Square pauses mid-lesson for hands-on maths practice.
+              {demoBundle?.lesson?.summary ||
+                'Press Play or select a checkpoint along the timeline to see how Vees Square pauses mid-lesson for hands-on maths practice.'}
             </p>
           </div>
           <button
             type="button"
-            onClick={() => onNavigate('/courses')}
-            className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#5269F5] hover:underline whitespace-nowrap shrink-0"
+            onClick={() => onNavigate('/classes')}
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#5269F5] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Browse All Courses
+            Explore Classes 1–10
             <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
@@ -168,9 +173,26 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
             interactions={demoBundle.interactions}
             isAuthenticated={Boolean(user)}
           />
-        ) : (
+        ) : demoLoading ? (
           <div className="rounded-2xl border border-slate-200/80 bg-white p-10 text-center text-sm text-[#5B5E76]">
-            Loading interactive Class 6 Fractions preview...
+            Loading interactive preview lesson...
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-10 text-center space-y-3">
+            <p className="font-display text-base font-bold text-[#171827]">
+              Interactive Preview Temporarily Paused
+            </p>
+            <p className="text-sm text-[#5B5E76]">
+              Explore Class 1–10 plans or sign in to access your interactive mathematics curriculum.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('/subscriptions')}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#5269F5] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#4157E3] cursor-pointer"
+            >
+              View Class Plans
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
         )}
       </section>

@@ -53,7 +53,9 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
   continueLabel = 'Continue Lesson',
 }) => {
   const [selectedChoice, setSelectedChoice] = useState<string>('');
+  const [selectedChoices, setSelectedChoices] = useState<string[]>([]);
   const [textInput, setTextInput] = useState<string>('');
+  const [extraAnswers, setExtraAnswers] = useState<Record<number, unknown>>({});
   const [buckets, setBuckets] = useState<Record<string, string[]>>({});
   const [selectedItemForBucket, setSelectedItemForBucket] = useState<string | null>(null);
   const [matchLeft, setMatchLeft] = useState<string | null>(null);
@@ -72,7 +74,9 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
   // Reset local interaction state whenever activity changes
   useEffect(() => {
     setSelectedChoice('');
+    setSelectedChoices([]);
     setTextInput('');
+    setExtraAnswers({});
     setShowHint(false);
     setFeedback(null);
     setErrorMsg(null);
@@ -117,7 +121,25 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
     onStartAnswering?.();
   };
 
-  const buildAnswerPayload = (): { valid: boolean; value: unknown; error?: string } => {
+  const rawConfigQuestions = Array.isArray(activity.config?.questions)
+    ? (activity.config.questions as Array<{
+        id?: string;
+        prompt: string;
+        activityType?: string;
+        options?: Array<{ optionKey: string; label: string }>;
+        config?: Record<string, unknown>;
+      }>)
+    : [];
+
+  const firstIncludesPrimary =
+    rawConfigQuestions.length > 0 &&
+    rawConfigQuestions[0].prompt.trim() === activity.question.trim();
+
+  const followUpQuestions = firstIncludesPrimary
+    ? rawConfigQuestions.slice(1)
+    : rawConfigQuestions;
+
+  const buildPrimaryAnswerPayload = (): { valid: boolean; value: unknown; error?: string } => {
     switch (activity.activityType) {
       case 'mcq':
       case 'true_false':
@@ -126,7 +148,14 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
         if (!selectedChoice) return { valid: false, value: null, error: 'Please select an answer.' };
         return { valid: true, value: selectedChoice };
 
+      case 'multiple_select':
+        if (selectedChoices.length === 0) {
+          return { valid: false, value: null, error: 'Please select at least one option.' };
+        }
+        return { valid: true, value: selectedChoices };
+
       case 'fill_blanks':
+      case 'short_answer':
       case 'math_puzzle':
         if (!textInput.trim()) return { valid: false, value: null, error: 'Please enter your answer.' };
         return { valid: true, value: textInput.trim() };
@@ -165,6 +194,41 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
       default:
         return { valid: true, value: selectedChoice || textInput };
     }
+  };
+
+  const buildAnswerPayload = (): { valid: boolean; value: unknown; error?: string } => {
+    const primary = buildPrimaryAnswerPayload();
+    if (!primary.valid) return primary;
+    if (followUpQuestions.length === 0) return primary;
+
+    const extraList: unknown[] = [];
+    for (let idx = 0; idx < followUpQuestions.length; idx++) {
+      const fq = followUpQuestions[idx];
+      const ans = extraAnswers[idx];
+      const fType = fq.activityType || activity.activityType;
+      if (fType === 'multiple_select') {
+        if (!Array.isArray(ans) || ans.length === 0) {
+          return {
+            valid: false,
+            value: null,
+            error: `Please select at least one option for Question ${idx + 2}.`,
+          };
+        }
+        extraList.push(ans);
+      } else {
+        const str = String(ans ?? '').trim();
+        if (!str) {
+          return {
+            valid: false,
+            value: null,
+            error: `Please answer Question ${idx + 2} before checking.`,
+          };
+        }
+        extraList.push(str);
+      }
+    }
+
+    return { valid: true, value: [primary.value, ...extraList] };
   };
 
   const handleSubmit = async (e?: React.FormEvent) => {
@@ -378,6 +442,52 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
         );
       }
 
+      case 'multiple_select': {
+        const opts = activity.options || [];
+        return (
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-slate-500">Select all options that apply:</p>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {opts.map((opt) => {
+                const checked = selectedChoices.includes(opt.optionKey);
+                return (
+                  <button
+                    key={opt.optionKey}
+                    type="button"
+                    disabled={Boolean(feedback?.isCorrect)}
+                    onClick={() => {
+                      notifyAnswering();
+                      setSelectedChoices((prev) =>
+                        prev.includes(opt.optionKey)
+                          ? prev.filter((k) => k !== opt.optionKey)
+                          : [...prev, opt.optionKey]
+                      );
+                    }}
+                    className={`flex items-center gap-3 rounded-lg border px-4 py-3 text-left text-sm font-medium transition-colors ${
+                      checked
+                        ? 'border-[#2563EB] bg-blue-50 text-[#0B1538]'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border text-xs font-bold ${
+                        checked
+                          ? 'border-[#2563EB] bg-[#2563EB] text-white'
+                          : 'border-slate-300 bg-slate-50 text-transparent'
+                      }`}
+                    >
+                      ✓
+                    </span>
+                    <span className="font-mono text-xs uppercase text-slate-500">{opt.optionKey}.</span>
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+
       case 'true_false': {
         return (
           <div className="grid grid-cols-2 gap-3">
@@ -465,9 +575,31 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
                 setTextInput(e.target.value);
               }}
               placeholder={String(activity.config?.placeholder || 'Enter value')}
-              className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-2 text-center font-mono text-base font-semibold text-slate-900 focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+              className="w-36 rounded-lg border border-slate-300 bg-white px-3 py-2 text-center font-mono text-base font-semibold text-slate-900 focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-blue-500/20"
             />
             {suffix && <span className="font-mono text-base font-semibold text-slate-800">{suffix}</span>}
+          </div>
+        );
+      }
+
+      case 'short_answer': {
+        return (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2">
+            <label htmlFor={`short-${activity.id}`} className="block text-xs font-semibold text-slate-700">
+              Short Answer
+            </label>
+            <input
+              id={`short-${activity.id}`}
+              type="text"
+              value={textInput}
+              disabled={Boolean(feedback?.isCorrect)}
+              onChange={(e) => {
+                notifyAnswering();
+                setTextInput(e.target.value);
+              }}
+              placeholder={String(activity.config?.placeholder || 'Type your answer here...')}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:border-[#2563EB] focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+            />
           </div>
         );
       }
@@ -719,6 +851,116 @@ export const InteractiveActivityRenderer: React.FC<InteractiveActivityRendererPr
 
       <form onSubmit={handleSubmit} className="mt-3 space-y-3">
         {renderActivityInput()}
+
+        {followUpQuestions.length > 0 && (
+          <div className="space-y-3 pt-2 border-t border-slate-200">
+            {followUpQuestions.map((fq, idx) => {
+              const fType = fq.activityType || activity.activityType;
+              const currentAns = extraAnswers[idx];
+              return (
+                <div key={fq.id || idx} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-[#5269F5]">
+                    Question {idx + 2}
+                  </p>
+                  <p className="text-sm font-medium text-slate-900">{fq.prompt}</p>
+
+                  {fType === 'mcq' && Array.isArray(fq.options) && (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {fq.options.map((opt) => (
+                        <button
+                          key={opt.optionKey}
+                          type="button"
+                          disabled={Boolean(feedback?.isCorrect)}
+                          onClick={() => {
+                            notifyAnswering();
+                            setExtraAnswers((prev) => ({ ...prev, [idx]: opt.optionKey }));
+                          }}
+                          className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
+                            currentAns === opt.optionKey
+                              ? 'border-[#2563EB] bg-blue-50 text-[#0B1538]'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="font-mono uppercase font-bold">{opt.optionKey}.</span>
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {fType === 'multiple_select' && Array.isArray(fq.options) && (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {fq.options.map((opt) => {
+                        const arr = Array.isArray(currentAns) ? (currentAns as string[]) : [];
+                        const checked = arr.includes(opt.optionKey);
+                        return (
+                          <button
+                            key={opt.optionKey}
+                            type="button"
+                            disabled={Boolean(feedback?.isCorrect)}
+                            onClick={() => {
+                              notifyAnswering();
+                              const next = checked
+                                ? arr.filter((k) => k !== opt.optionKey)
+                                : [...arr, opt.optionKey];
+                              setExtraAnswers((prev) => ({ ...prev, [idx]: next }));
+                            }}
+                            className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
+                              checked
+                                ? 'border-[#2563EB] bg-blue-50 text-[#0B1538]'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="font-mono">{checked ? '☑' : '☐'}</span>
+                            <span className="font-mono uppercase font-bold">{opt.optionKey}.</span>
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {fType === 'true_false' && (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {['true', 'false'].map((val) => (
+                        <button
+                          key={val}
+                          type="button"
+                          disabled={Boolean(feedback?.isCorrect)}
+                          onClick={() => {
+                            notifyAnswering();
+                            setExtraAnswers((prev) => ({ ...prev, [idx]: val }));
+                          }}
+                          className={`rounded-lg border px-3 py-2 text-xs font-semibold capitalize ${
+                            currentAns === val
+                              ? 'border-[#2563EB] bg-blue-50 text-[#0B1538]'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {val}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {(fType === 'fill_blanks' || fType === 'short_answer' || fType === 'math_puzzle') && (
+                    <input
+                      type="text"
+                      value={String(currentAns ?? '')}
+                      disabled={Boolean(feedback?.isCorrect)}
+                      onChange={(e) => {
+                        notifyAnswering();
+                        setExtraAnswers((prev) => ({ ...prev, [idx]: e.target.value }));
+                      }}
+                      placeholder="Enter answer..."
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900 focus:border-[#2563EB] focus:outline-none"
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {errorMsg && (
           <div

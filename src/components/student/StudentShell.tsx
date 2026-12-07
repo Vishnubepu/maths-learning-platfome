@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Award, BookOpen, CheckCircle, Home, LogOut, Menu, PieChart, User, X } from 'lucide-react';
+import { Award, BookOpen, CheckCircle, GraduationCap, Home, LogOut, Menu, PieChart, Sparkles, User, X } from 'lucide-react';
 import { VeesSquareLogo } from '../PublicLayout';
 import type { DashboardPayment, DashboardSubscription } from './types';
 
@@ -83,19 +83,31 @@ export const StudentShell: React.FC<StudentShellProps> = ({
             </button>
           </div>
 
-          {/* Student Profile Card in Sidebar */}
-          <div className="rounded-2xl border border-[#E7E8F2] bg-white p-4 flex items-center gap-3.5 shadow-sm">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#5269F5] font-display font-bold text-white text-base">
-              {initials}
+          {/* Student Profile Card in Sidebar - Prominently Highlighting Class */}
+          <div className="rounded-2xl border-2 border-[#5269F5]/25 bg-gradient-to-br from-white via-[#FAF9FF] to-[#F1F0FF] p-4.5 flex flex-col gap-3 shadow-md shadow-[#5269F5]/5">
+            <div className="flex items-center gap-3">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#5269F5] to-[#7A5AF8] font-display font-bold text-white text-base shadow-md shadow-[#5269F5]/30">
+                {initials}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="font-display text-sm font-bold text-[#171827] truncate">
+                  {studentName}
+                </p>
+                <p className="text-[11px] text-[#5B5E76] truncate">
+                  {studentEmail || 'Vees Square Student'}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0 flex-1">
-              <p className="font-display text-sm font-bold text-[#171827] truncate">
-                {studentName}
-              </p>
-              <p className="text-xs text-[#5B5E76] flex items-center gap-1 mt-0.5">
-                <Award className="h-3.5 w-3.5 text-[#5269F5]" />
-                <span>Class {currentClassNumber} Learner</span>
-              </p>
+
+            {/* Prominent Class Badge */}
+            <div className="flex items-center justify-between pt-2 border-t border-[#E7E8F2]">
+              <span className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#5269F5] to-[#7A5AF8] px-3 py-1.5 text-xs font-black tracking-wide text-white shadow-sm shadow-[#5269F5]/25">
+                <GraduationCap className="h-3.5 w-3.5" />
+                CLASS {currentClassNumber}
+              </span>
+              <span className="text-[11px] font-semibold text-[#5269F5] bg-[#5269F5]/10 px-2.5 py-1 rounded-lg">
+                Mathematics
+              </span>
             </div>
           </div>
 
@@ -166,23 +178,31 @@ export const StudentShell: React.FC<StudentShellProps> = ({
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-72 flex flex-col min-h-screen">
         {/* Top Mobile Bar */}
-        <header className="lg:hidden px-4 py-4 bg-white border-b border-[#E7E8F2] flex items-center justify-between">
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(true)}
-            aria-label="Open sidebar menu"
-            className="rounded-xl p-2 text-[#171827] hover:bg-[#FAF9FF]"
-          >
-            <Menu className="h-6 w-6" />
-          </button>
-          <VeesSquareLogo />
-          <button
-            type="button"
-            onClick={() => onNavigate('/dashboard/plans')}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#5269F5] text-white font-bold text-xs"
-          >
-            {initials}
-          </button>
+        <header className="lg:hidden px-4 py-3 bg-white border-b border-[#E7E8F2] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open sidebar menu"
+              className="rounded-xl p-2 text-[#171827] hover:bg-[#FAF9FF]"
+            >
+              <Menu className="h-6 w-6" />
+            </button>
+            <VeesSquareLogo />
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-[#5269F5] to-[#7A5AF8] px-2.5 py-1 text-[11px] font-black text-white shadow-sm">
+              <GraduationCap className="h-3 w-3" />
+              Class {currentClassNumber}
+            </span>
+            <button
+              type="button"
+              onClick={() => onNavigate('/dashboard/plans')}
+              className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#5269F5] text-white font-bold text-xs shadow-sm"
+            >
+              {initials}
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-8 lg:p-12 max-w-7xl mx-auto w-full space-y-8">

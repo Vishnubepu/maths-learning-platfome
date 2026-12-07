@@ -96,7 +96,26 @@ export const ManageSubscriptionView: React.FC<ManageSubscriptionViewProps> = ({
     return map;
   }, [subscriptions]);
 
+  const activeGradeNumbers = useMemo(() => {
+    return Array.from(activeSubsByGrade.keys()).sort((a, b) => a - b);
+  }, [activeSubsByGrade]);
+
+  const displayedGrades = useMemo(() => {
+    if (mode === 'extend') {
+      return activeGradeNumbers;
+    }
+    return Array.from({ length: 10 }, (_, i) => i + 1);
+  }, [mode, activeGradeNumbers]);
+
   const hasActiveSubscriptions = activeSubsByGrade.size > 0;
+
+  useEffect(() => {
+    if (mode === 'extend' && activeGradeNumbers.length > 0) {
+      if (!activeSubsByGrade.has(selectedGrade)) {
+        setSelectedGrade(activeGradeNumbers[0]);
+      }
+    }
+  }, [mode, activeGradeNumbers, activeSubsByGrade, selectedGrade]);
 
   useEffect(() => {
     let isMounted = true;
@@ -490,56 +509,79 @@ export const ManageSubscriptionView: React.FC<ManageSubscriptionViewProps> = ({
                 <h2 className="font-display text-lg font-bold text-[#171827]">1. Select Class</h2>
                 <p className="text-xs text-[#5B5E76]">
                   {mode === 'extend'
-                    ? 'Choose which class subscription you want to extend or renew.'
+                    ? 'Choose which active class subscription you want to extend or renew.'
                     : 'Choose the class you want to subscribe to.'}
                 </p>
               </div>
 
-              {mode === 'extend' && !hasActiveSubscriptions && (
-                <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
-                  You do not have any active class subscriptions yet. You can choose any class from below to subscribe!
+              {mode === 'extend' && activeGradeNumbers.length === 0 ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-center space-y-3">
+                  <p className="text-sm font-semibold text-amber-950">
+                    No Active Subscriptions Found to Extend
+                  </p>
+                  <p className="text-xs text-amber-800 max-w-md mx-auto">
+                    You do not currently have any active class subscriptions. Click &quot;Add New Class&quot; to subscribe to a class.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectMode('add')}
+                    className="rounded-xl bg-[#5269F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4157E3]"
+                  >
+                    Subscribe to a New Class
+                  </button>
+                </div>
+              ) : (
+                <div
+                  className={
+                    mode === 'extend'
+                      ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3'
+                      : 'grid grid-cols-2 sm:grid-cols-5 gap-3'
+                  }
+                >
+                  {displayedGrades.map((grade) => {
+                    const isSelected = selectedGrade === grade;
+                    const hasActive = activeSubsByGrade.has(grade);
+                    return (
+                      <button
+                        key={grade}
+                        type="button"
+                        onClick={() => setSelectedGrade(grade)}
+                        className={`relative flex flex-col items-center justify-center gap-2.5 rounded-2xl p-4 transition-all ${
+                          isSelected
+                            ? 'bg-gradient-to-br from-[#5269F5] to-[#7A5AF8] text-white shadow-lg shadow-[#5269F5]/30 border-2 border-[#5269F5] scale-[1.03]'
+                            : hasActive
+                            ? 'bg-gradient-to-br from-white via-[#FAF9FF] to-[#ECE9FF] border-2 border-[#5269F5]/30 text-[#171827] hover:border-[#5269F5] hover:shadow-md'
+                            : 'bg-white border-2 border-[#E7E8F2] text-[#171827] hover:border-[#5269F5]/50 hover:bg-[#FAF9FF] hover:shadow-sm'
+                        }`}
+                      >
+                        {/* Checkmark badge on selected card */}
+                        {isSelected && (
+                          <div className="absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-white text-[#5269F5] shadow-xs">
+                            <Check className="h-3 w-3 stroke-[3]" />
+                          </div>
+                        )}
+
+                        <div className={`flex h-10 w-10 items-center justify-center rounded-xl transition-colors ${
+                          isSelected ? 'bg-white/20 text-white' : hasActive ? 'bg-[#5269F5]/10 text-[#5269F5]' : 'bg-[#FAF9FF] text-[#5269F5]'
+                        }`}>
+                          <GraduationCap className="h-5 w-5" />
+                        </div>
+                        <span className="font-display text-sm font-black whitespace-nowrap">Class {grade}</span>
+
+                        {hasActive && (
+                          <span
+                            className={`text-[10px] font-bold rounded-full px-2 py-0.5 ${
+                              isSelected ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            Active
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
-
-              {/* 2 Rows of 5 Class Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                {Array.from({ length: 10 }, (_, i) => i + 1).map((grade) => {
-                  const isSelected = selectedGrade === grade;
-                  const hasActive = activeSubsByGrade.has(grade);
-                  return (
-                    <button
-                      key={grade}
-                      type="button"
-                      onClick={() => setSelectedGrade(grade)}
-                      className={`relative flex flex-col items-center justify-center gap-2 rounded-2xl p-4 transition-all ${
-                        isSelected
-                          ? 'bg-[#5269F5] text-white shadow-md shadow-[#5269F5]/25 border-2 border-[#5269F5]'
-                          : 'bg-[#FAF9FF] border border-[#E7E8F2] text-[#171827] hover:border-[#5269F5]/50 hover:bg-white'
-                      }`}
-                    >
-                      {/* Checkmark badge on selected card */}
-                      {isSelected && (
-                        <div className="absolute top-2 right-2 flex h-4 w-4 items-center justify-center rounded-full bg-white text-[#5269F5]">
-                          <Check className="h-2.5 w-2.5 stroke-[3]" />
-                        </div>
-                      )}
-
-                      <BookOpen className={`h-6 w-6 ${isSelected ? 'text-white' : 'text-[#5269F5]'}`} />
-                      <span className="font-display text-sm font-bold whitespace-nowrap">Class {grade}</span>
-
-                      {hasActive && (
-                        <span
-                          className={`text-[9px] font-bold rounded-full px-1.5 py-0.5 ${
-                            isSelected ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
-                          }`}
-                        >
-                          Active
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
 
               {activeSubForSelected && (
                 <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2">

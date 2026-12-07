@@ -24,6 +24,58 @@ test('validates MCQ and awards full XP on first attempt, reduced on retry', () =
   assert.equal(alreadyDone.xpAwarded, 0);
 });
 
+test('validates multiple_select regardless of selection order', () => {
+  const ms = {
+    id: 'ms1',
+    activityType: 'multiple_select',
+    correctAnswer: ['a', 'c'],
+    points: 40,
+    maxRetries: 2,
+  };
+  assert.equal(validateActivityAnswer(ms, ['c', 'A'], 1, false).isCorrect, true);
+  assert.equal(validateActivityAnswer(ms, ['a'], 1, false).isCorrect, false);
+  assert.equal(validateActivityAnswer(ms, ['a', 'b', 'c'], 1, false).isCorrect, false);
+});
+
+test('validates short_answer with numeric equivalence and case normalization', () => {
+  const saText = {
+    id: 'sa1',
+    activityType: 'short_answer',
+    correctAnswer: 'Equilateral Triangle',
+    points: 25,
+    maxRetries: 2,
+  };
+  assert.equal(validateActivityAnswer(saText, '  equilateral   triangle ', 1, false).isCorrect, true);
+  assert.equal(validateActivityAnswer(saText, 'Scalene', 1, false).isCorrect, false);
+
+  const saNum = {
+    id: 'sa2',
+    activityType: 'short_answer',
+    correctAnswer: '1/2',
+    points: 25,
+    maxRetries: 2,
+  };
+  assert.equal(validateActivityAnswer(saNum, '0.5', 1, false).isCorrect, true);
+});
+
+test('validates multi-question activity bundle accurately', () => {
+  const multi = {
+    id: 'mq1',
+    activityType: 'mcq',
+    correctAnswer: 'a',
+    points: 50,
+    maxRetries: 2,
+    config: {
+      questions: [
+        { id: 'q1', prompt: 'Q1', activityType: 'mcq', correctAnswer: 'a' },
+        { id: 'q2', prompt: 'Q2', activityType: 'fill_blanks', correctAnswer: '12' },
+      ],
+    },
+  };
+  assert.equal(validateActivityAnswer(multi, ['a', '12'], 1, false).isCorrect, true);
+  assert.equal(validateActivityAnswer(multi, ['a', '10'], 1, false).isCorrect, false);
+});
+
 test('validates fill_blanks including fraction equivalence', () => {
   const fill = {
     id: 'a2',

@@ -2,8 +2,13 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { profiles, roles, studentXp } from '../db/schema.ts';
+import { adminCategories, profiles, roles, studentXp } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import {
+  hasAdminPermission,
+  resolveEffectiveAdminPermissions,
+  type AdminPermissionKey,
+} from '../utils/adminPermissions.ts';
 
 // Ephemeral fallback secret per process if SESSION_SECRET is unset (never hardcoded)
 const IN_MEMORY_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
@@ -24,6 +29,8 @@ export interface SessionPayload {
 
 export interface AuthRequest extends Request {
   userProfile?: typeof profiles.$inferSelect;
+  userPermissions?: string[];
+  adminCategory?: { id: string; name: string } | null;
 }
 
 export function hashPassword(password: string): string {
@@ -75,6 +82,41 @@ export function verifySessionToken(token: string): SessionPayload | null {
   } catch {
     return null;
   }
+}
+
+export async function resolveProfilePermissions(profile: typeof profiles.$inferSelect): Promise<{
+  permissions: string[];
+  adminCategory: { id: string; name: string } | null;
+}> {
+  if (profile.roleName === 'super_admin') {
+    return {
+      permissions: resolveEffectiveAdminPermissions({ roleName: 'super_admin' }),
+      adminCategory: null,
+    };
+  }
+  if (profile.adminCategoryId) {
+    const [cat] = await db
+      .select()
+      .from(adminCategories)
+      .where(eq(adminCategories.id, profile.adminCategoryId))
+      .limit(1);
+    if (cat) {
+      return {
+        permissions: resolveEffectiveAdminPermissions({
+          roleName: profile.roleName,
+          categoryPermissions: cat.permissions,
+        }),
+        adminCategory: { id: cat.id, name: cat.name },
+      };
+    }
+  }
+  return {
+    permissions: resolveEffectiveAdminPermissions({
+      roleName: profile.roleName,
+      categoryPermissions: [],
+    }),
+    adminCategory: null,
+  };
 }
 
 export async function resolveUserFromToken(
@@ -152,10 +194,13 @@ export const requireAuth = async (req: AuthRequest, res: Response, next: NextFun
   const token = authHeader.slice('Bearer '.length).trim();
   const profile = await resolveUserFromToken(token);
   if (!profile || !profile.isActive) {
-    res.status(401).json({ error: 'Invalid or expired session' });
+    res.status(401).json({ error: 'Invalid, blocked, or expired session' });
     return;
   }
+  const resolved = await resolveProfilePermissions(profile);
   req.userProfile = profile;
+  req.userPermissions = resolved.permissions;
+  req.adminCategory = resolved.adminCategory;
   next();
 };
 
@@ -165,7 +210,10 @@ export const optionalAuth = async (req: AuthRequest, _res: Response, next: NextF
     const token = authHeader.slice('Bearer '.length).trim();
     const profile = await resolveUserFromToken(token);
     if (profile && profile.isActive) {
+      const resolved = await resolveProfilePermissions(profile);
       req.userProfile = profile;
+      req.userPermissions = resolved.permissions;
+      req.adminCategory = resolved.adminCategory;
     }
   }
   next();
@@ -179,6 +227,49 @@ export const requireRole = (allowedRoles: string[]) => {
     }
     if (!allowedRoles.includes(req.userProfile.roleName)) {
       res.status(403).json({ error: 'Insufficient permissions for this action' });
+      return;
+    }
+    next();
+  };
+};
+
+export const requireAdminPermission = (permission: AdminPermissionKey) => {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.userProfile) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (
+      !hasAdminPermission(
+        { roleName: req.userProfile.roleName, permissions: req.userPermissions },
+        permission
+      )
+    ) {
+      res.status(403).json({
+        error: 'Insufficient permissions: your admin category cannot perform this action.',
+      });
+      return;
+    }
+    next();
+  };
+};
+
+export const requireAnyAdminPermission = (permissionsList: AdminPermissionKey[]) => {
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.userProfile) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const allowed = permissionsList.some((perm) =>
+      hasAdminPermission(
+        { roleName: req.userProfile!.roleName, permissions: req.userPermissions },
+        perm
+      )
+    );
+    if (!allowed) {
+      res.status(403).json({
+        error: 'Insufficient permissions: your admin category cannot access this resource.',
+      });
       return;
     }
     next();

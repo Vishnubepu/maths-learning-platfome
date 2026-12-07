@@ -4,6 +4,7 @@ import {
   achievements,
   activities,
   activityOptions,
+  adminCategories,
   assessments,
   chapters,
   classes,
@@ -27,7 +28,9 @@ import {
   teacherAssignments,
   videoInteractions,
   videos,
+  websiteSettings,
 } from './schema.ts';
+import { WEBSITE_SECTIONS } from '../utils/adminPermissions.ts';
 
 const PUBLIC_SAMPLE_COURSE_SLUG = 'sample-interactive-preview';
 
@@ -1571,6 +1574,83 @@ async function ensureClassWiseSubscriptionsData(): Promise<void> {
     }
   }
 
+  // 7. Ensure Admin Role, Admin Categories, and 14 Website Control Center settings exist idempotently
+  await ensureAdminCategoriesAndWebsiteSettings();
+
   // Clean unused import warning if any
   void isNull;
+}
+
+async function ensureAdminCategoriesAndWebsiteSettings(): Promise<void> {
+  await db
+    .insert(roles)
+    .values({
+      name: 'admin',
+      description: 'Category-scoped administrator with granular RBAC permissions',
+      permissions: ['admin:scoped'],
+    })
+    .onConflictDoNothing({ target: roles.name });
+
+  const defaultCategories = [
+    {
+      name: 'Curriculum Manager',
+      description: 'Manage Classes 1–10 chapters, subtopics, video lessons, and interactive checkpoints.',
+      permissions: ['view_overview', 'manage_courses', 'manage_videos', 'manage_activities'],
+    },
+    {
+      name: 'Student Support & Billing',
+      description: 'Manage class-wise student accounts, subscription extensions, payments, and announcements.',
+      permissions: [
+        'view_overview',
+        'manage_users',
+        'manage_subscriptions',
+        'manage_payments',
+        'manage_notifications',
+      ],
+    },
+    {
+      name: 'Analytics & Insights',
+      description: 'Monitor platform analytics, tricky checkpoints, and download CSV reports.',
+      permissions: ['view_overview', 'manage_analytics'],
+    },
+  ];
+
+  for (const cat of defaultCategories) {
+    await db
+      .insert(adminCategories)
+      .values(cat)
+      .onConflictDoNothing({ target: adminCategories.name });
+  }
+
+  // Assign demo teacher Priya to Curriculum Manager if unassigned
+  const [curriculumCat] = await db
+    .select()
+    .from(adminCategories)
+    .where(eq(adminCategories.name, 'Curriculum Manager'))
+    .limit(1);
+  if (curriculumCat) {
+    const [priya] = await db
+      .select()
+      .from(profiles)
+      .where(eq(profiles.email, 'priya.teacher@veessquare.edu'))
+      .limit(1);
+    if (priya && !priya.adminCategoryId) {
+      await db
+        .update(profiles)
+        .set({ adminCategoryId: curriculumCat.id, updatedAt: new Date() })
+        .where(eq(profiles.id, priya.id));
+    }
+  }
+
+  for (const sec of WEBSITE_SECTIONS) {
+    await db
+      .insert(websiteSettings)
+      .values({
+        sectionKey: sec.sectionKey,
+        label: sec.label,
+        description: sec.description,
+        isEnabled: true,
+      })
+      .onConflictDoNothing({ target: websiteSettings.sectionKey });
+  }
 }

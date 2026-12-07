@@ -11,6 +11,7 @@ import {
   achievements,
   activities,
   activityOptions,
+  adminCategories,
   assessments,
   assessmentSubmissions,
   auditLogs,
@@ -39,6 +40,7 @@ import {
   teacherAssignments,
   videoInteractions,
   videos,
+  websiteSettings,
 } from './src/db/schema.ts';
 import { ensureSeedData } from './src/db/seed.ts';
 import {
@@ -46,13 +48,24 @@ import {
   hashPassword,
   optionalAuth,
   rateLimit,
+  requireAdminPermission,
+  requireAnyAdminPermission,
   requireAuth,
   requireRole,
+  resolveProfilePermissions,
   resolveUserFromToken,
   signSessionToken,
   verifyPassword,
   type AuthRequest,
 } from './src/middleware/auth.ts';
+import {
+  ADMIN_PERMISSIONS,
+  ALL_ADMIN_PERMISSION_KEYS,
+  WEBSITE_SECTIONS,
+  buildClassStudentStats,
+  type StudentRosterRecord,
+  type WebsiteSectionKey,
+} from './src/utils/adminPermissions.ts';
 import { validateActivityAnswer } from './src/utils/activityValidator.ts';
 import {
   getActiveSubscribedClassIds,
@@ -73,6 +86,9 @@ import {
   createUserNotification,
   getActiveClassIdsForUser,
   getEffectiveSubscriptionsForUser,
+  getWebsiteSettingsMap,
+  isStaffRole,
+  isWebsiteSectionEnabled,
   PUBLIC_SAMPLE_COURSE_SLUG,
   recordSubscriptionEvent,
   resolveAssessmentHierarchy,
@@ -87,8 +103,67 @@ import {
   type ProgressUnitItem,
 } from './src/utils/studentProgress.ts';
 import { calculateLevelFromXp, getAgeBand } from './src/utils/videoEngine.ts';
+import {
+  isValidVideoSourceUrl,
+  serializeActivityForPayload,
+  validateLandingPreviewForSave,
+  validateLessonForSave,
+  type DraftTimelineActivity,
+  type LandingPreviewPayload,
+  type LessonCreatorPayload,
+} from './src/utils/lessonCreatorValidation.ts';
+import { calculateCategoryCounts } from './src/utils/userManagementRules.ts';
+import {
+  computeClassPlanSyncState,
+  isCourseEffectivelyPublic,
+  resolveHierarchyVisibility,
+} from './src/utils/hierarchicalCourseRules.ts';
 
 dotenv.config();
+
+function getVideoHostingConfig() {
+  const bunnyConfigured = Boolean(process.env.BUNNY_STREAM_API_KEY && process.env.BUNNY_LIBRARY_ID);
+  const muxConfigured = Boolean(process.env.MUX_TOKEN_ID && process.env.MUX_TOKEN_SECRET);
+  return {
+    activeProvider: bunnyConfigured ? 'bunny_stream' : muxConfigured ? 'mux' : 'html5_local',
+    bunnyConfigured,
+    muxConfigured,
+    maxUploadMb: 250,
+    acceptedVideoTypes: ['video/mp4', 'video/webm', 'video/quicktime'],
+  };
+}
+
+function streamRangeVideoFile(req: express.Request, res: express.Response, filePath: string) {
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType =
+    ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
+
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType);
+
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    if (Number.isNaN(start) || start < 0 || start >= fileSize || end >= fileSize || end < start) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+    res.setHeader('Content-Length', String(chunkSize));
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(fileSize));
+  fs.createReadStream(filePath).pipe(res);
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -101,6 +176,15 @@ interface RawBodyRequest extends AuthRequest {
 function sanitizeProfile(p: typeof profiles.$inferSelect) {
   const { passwordHash: _removed, ...rest } = p;
   return rest;
+}
+
+async function buildAuthProfilePayload(p: typeof profiles.$inferSelect) {
+  const resolved = await resolveProfilePermissions(p);
+  return {
+    ...sanitizeProfile(p),
+    permissions: resolved.permissions,
+    adminCategory: resolved.adminCategory,
+  };
 }
 
 async function writeAuditLog(
@@ -121,6 +205,89 @@ async function writeAuditLog(
   } catch (err) {
     console.error('Audit log insert failed:', err);
   }
+}
+
+async function syncPlansVisibilityForClassIds(
+  classIds: string[],
+  actorId?: string | null
+): Promise<Array<{ id: string; name: string; classId: string | null; isActive: boolean }>> {
+  const uniqueClassIds = Array.from(new Set(classIds.filter(Boolean)));
+  if (uniqueClassIds.length === 0) return [];
+
+  const [allCurricula, allCourses, matchingPlans] = await Promise.all([
+    db.select().from(curricula),
+    db.select().from(courses).where(ne(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG)),
+    db.select().from(plans).where(inArray(plans.classId, uniqueClassIds)),
+  ]);
+
+  const syncedPlans: Array<{ id: string; name: string; classId: string | null; isActive: boolean }> = [];
+  for (const plan of matchingPlans) {
+    if (!plan.classId) continue;
+    const syncState = computeClassPlanSyncState({
+      classId: plan.classId,
+      courses: allCourses,
+      curricula: allCurricula,
+    });
+
+    const prevAllowed = JSON.stringify(plan.allowedCourseIds ?? []);
+    const nextAllowed = JSON.stringify(syncState.allowedCourseIds);
+
+    if (plan.isActive !== syncState.shouldBeActive || prevAllowed !== nextAllowed) {
+      const [updatedPlan] = await db
+        .update(plans)
+        .set({
+          isActive: syncState.shouldBeActive,
+          allowedCourseIds: syncState.allowedCourseIds,
+          updatedAt: new Date(),
+        })
+        .where(eq(plans.id, plan.id))
+        .returning();
+
+      await writeAuditLog(actorId ?? null, 'SYNC_PLAN_VISIBILITY', 'plan', plan.id, {
+        classId: plan.classId,
+        previousIsActive: plan.isActive,
+        nextIsActive: syncState.shouldBeActive,
+        allowedCourseIds: syncState.allowedCourseIds,
+      });
+
+      syncedPlans.push({
+        id: updatedPlan.id,
+        name: updatedPlan.name,
+        classId: updatedPlan.classId,
+        isActive: updatedPlan.isActive,
+      });
+    } else {
+      syncedPlans.push({
+        id: plan.id,
+        name: plan.name,
+        classId: plan.classId,
+        isActive: plan.isActive,
+      });
+    }
+  }
+
+  return syncedPlans;
+}
+
+function isLessonPubliclyVisible(
+  hierarchy: NonNullable<Awaited<ReturnType<typeof resolveLessonHierarchy>>>
+): boolean {
+  if (hierarchy.isPublicSample) {
+    return (
+      hierarchy.chapter.isPublished !== false &&
+      (!hierarchy.subtopic || hierarchy.subtopic.isPublished !== false) &&
+      hierarchy.lesson.isPublished !== false &&
+      (!hierarchy.video || hierarchy.video.isPublished !== false)
+    );
+  }
+  return resolveHierarchyVisibility({
+    curriculum: hierarchy.curriculum,
+    course: hierarchy.course,
+    chapter: hierarchy.chapter,
+    subtopic: hierarchy.subtopic,
+    lesson: hierarchy.lesson,
+    video: hierarchy.video,
+  }).effectivelyPublic;
 }
 
 async function evaluateAndAwardAchievements(studentId: string, newTotalXp: number, streakDays: number) {
@@ -179,7 +346,15 @@ async function evaluateAndAwardAchievements(studentId: string, newTotalXp: numbe
 export async function createApp(options: { attachFrontend?: boolean } = {}) {
   const { attachFrontend = true } = options;
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
   app.use(
     express.json({
@@ -195,6 +370,23 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
     res.status(403).json({
       error: 'Direct video downloads are disabled. Please sign in and use an active class subscription.',
     });
+  });
+
+  // Safe static serving for uploaded lesson thumbnail images only
+  app.get('/uploads/thumbnails/:filename', (req, res) => {
+    const safeName = path.basename(String(req.params.filename || ''));
+    const ext = path.extname(safeName).toLowerCase();
+    if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
+      res.status(404).end();
+      return;
+    }
+    const thumbDir = path.resolve(process.cwd(), 'public', 'uploads', 'thumbnails');
+    const targetPath = path.resolve(thumbDir, safeName);
+    if (!targetPath.startsWith(thumbDir + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.sendFile(targetPath);
   });
 
   // Lazy seed middleware on /api/*
@@ -215,9 +407,29 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
     res.json({ ok: true, service: 'vees-square', timestamp: new Date().toISOString() });
   });
 
+  app.get('/api/public/website-settings', async (_req, res) => {
+    try {
+      const settings = await getWebsiteSettingsMap();
+      const rows = await db.select().from(websiteSettings);
+      const rowMap = new Map(rows.map((r) => [r.sectionKey, r]));
+      res.json({
+        settings,
+        sections: WEBSITE_SECTIONS.map((def) => ({
+          ...def,
+          isEnabled: settings[def.sectionKey] !== false,
+          updatedAt: rowMap.get(def.sectionKey)?.updatedAt ?? null,
+        })),
+      });
+    } catch (err) {
+      console.error('Public website settings failed:', err);
+      res.status(500).json({ error: 'Unable to load website visibility settings.' });
+    }
+  });
+
   app.get('/api/public/catalog', async (_req, res) => {
     try {
-      const [allCurricula, allClasses, allSubjects, allCourses, allPlans, allChapters, allLessons] =
+      const visibility = await getWebsiteSettingsMap();
+      const [allCurricula, allClasses, allSubjects, allCourses, allPlans, allChapters, allSubtopics, allLessons] =
         await Promise.all([
           db.select().from(curricula).where(eq(curricula.isActive, true)).orderBy(asc(curricula.name)),
           db.select().from(classes).orderBy(asc(classes.gradeNumber)),
@@ -228,10 +440,17 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
             .where(and(eq(courses.isPublished, true), ne(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG)))
             .orderBy(asc(courses.sortOrder)),
           db.select().from(plans).where(eq(plans.isActive, true)).orderBy(asc(plans.priceInr)),
-          db.select().from(chapters),
+          db.select().from(chapters).where(eq(chapters.isPublished, true)),
+          db.select().from(subtopics).where(eq(subtopics.isPublished, true)),
           db.select().from(lessons).where(eq(lessons.isPublished, true)),
         ]);
 
+      const classMap = new Map(allClasses.map((c) => [c.id, c]));
+      const currMap = new Map(allCurricula.map((c) => [c.id, c]));
+      const subMap = new Map(allSubjects.map((s) => [s.id, s]));
+
+      const visibleCourses = allCourses.filter((course) => currMap.has(course.curriculumId));
+      const publishedSubtopicIds = new Set(allSubtopics.map((s) => s.id));
       const chapterCourseMap = new Map(allChapters.map((ch) => [ch.id, ch.courseId]));
       const courseChapterCounts = new Map<string, number>();
       const courseLessonCounts = new Map<string, number>();
@@ -240,34 +459,36 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         courseChapterCounts.set(ch.courseId, (courseChapterCounts.get(ch.courseId) || 0) + 1);
       }
       for (const lsn of allLessons) {
+        if (lsn.subtopicId && !publishedSubtopicIds.has(lsn.subtopicId)) continue;
         const cId = chapterCourseMap.get(lsn.chapterId);
         if (cId) {
           courseLessonCounts.set(cId, (courseLessonCounts.get(cId) || 0) + 1);
         }
       }
 
-      const classMap = new Map(allClasses.map((c) => [c.id, c]));
-      const currMap = new Map(allCurricula.map((c) => [c.id, c]));
-      const subMap = new Map(allSubjects.map((s) => [s.id, s]));
+      const enrichedCourses = visibility.courses
+        ? visibleCourses.map((course) => ({
+            ...course,
+            classInfo: classMap.get(course.classId) || null,
+            curriculumInfo: currMap.get(course.curriculumId) || null,
+            subjectInfo: subMap.get(course.subjectId) || null,
+            chapterCount: courseChapterCounts.get(course.id) || 0,
+            lessonCount: courseLessonCounts.get(course.id) || 0,
+          }))
+        : [];
 
-      const enrichedCourses = allCourses.map((course) => ({
-        ...course,
-        classInfo: classMap.get(course.classId) || null,
-        curriculumInfo: currMap.get(course.curriculumId) || null,
-        subjectInfo: subMap.get(course.subjectId) || null,
-        chapterCount: courseChapterCounts.get(course.id) || 0,
-        lessonCount: courseLessonCounts.get(course.id) || 0,
-      }));
-
-      const enrichedPlans = allPlans
-        .filter((p) => p.classId !== null)
-        .map((p) => ({
-          ...p,
-          classInfo: p.classId ? classMap.get(p.classId) || null : null,
-        }))
-        .sort((a, b) => (a.classInfo?.gradeNumber ?? 99) - (b.classInfo?.gradeNumber ?? 99));
+      const enrichedPlans = visibility.pricing_plans
+        ? allPlans
+            .filter((p) => p.classId !== null)
+            .map((p) => ({
+              ...p,
+              classInfo: p.classId ? classMap.get(p.classId) || null : null,
+            }))
+            .sort((a, b) => (a.classInfo?.gradeNumber ?? 99) - (b.classInfo?.gradeNumber ?? 99))
+        : [];
 
       res.json({
+        visibility,
         curricula: allCurricula,
         classes: allClasses,
         subjects: allSubjects,
@@ -282,12 +503,20 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
   app.get('/api/public/courses/:slug', async (req, res) => {
     try {
+      if (!(await isWebsiteSectionEnabled('courses'))) {
+        res.status(403).json({
+          error: 'Courses catalog is currently hidden by administrator.',
+          sectionDisabled: true,
+        });
+        return;
+      }
+
       const [course] = await db
         .select()
         .from(courses)
         .where(eq(courses.slug, req.params.slug))
         .limit(1);
-      if (!course || course.slug === PUBLIC_SAMPLE_COURSE_SLUG) {
+      if (!course || course.slug === PUBLIC_SAMPLE_COURSE_SLUG || !course.isPublished) {
         res.status(404).json({ error: 'Course not found' });
         return;
       }
@@ -298,6 +527,10 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         .from(curricula)
         .where(eq(curricula.id, course.curriculumId))
         .limit(1);
+      if (!curriculumInfo || !curriculumInfo.isActive) {
+        res.status(404).json({ error: 'Course not found' });
+        return;
+      }
       const [subjectInfo] = await db
         .select()
         .from(subjects)
@@ -307,7 +540,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       const courseChapters = await db
         .select()
         .from(chapters)
-        .where(eq(chapters.courseId, course.id))
+        .where(and(eq(chapters.courseId, course.id), eq(chapters.isPublished, true)))
         .orderBy(asc(chapters.sortOrder));
 
       const chapterIds = courseChapters.map((c) => c.id);
@@ -316,17 +549,22 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
             db
               .select()
               .from(lessons)
-              .where(inArray(lessons.chapterId, chapterIds))
+              .where(and(inArray(lessons.chapterId, chapterIds), eq(lessons.isPublished, true)))
               .orderBy(asc(lessons.sortOrder)),
             db
               .select()
               .from(subtopics)
-              .where(inArray(subtopics.chapterId, chapterIds))
+              .where(and(inArray(subtopics.chapterId, chapterIds), eq(subtopics.isPublished, true)))
               .orderBy(asc(subtopics.sortOrder)),
           ])
         : [[], []];
 
-      const lessonIds = chapterLessons.map((l) => l.id);
+      const publishedSubtopicIds = new Set(chapterSubtopics.map((s) => s.id));
+      const visibleLessons = chapterLessons.filter(
+        (l) => !l.subtopicId || publishedSubtopicIds.has(l.subtopicId)
+      );
+
+      const lessonIds = visibleLessons.map((l) => l.id);
       const interactions = lessonIds.length
         ? await db.select().from(videoInteractions).where(inArray(videoInteractions.lessonId, lessonIds))
         : [];
@@ -349,14 +587,14 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         chapters: courseChapters.map((ch) => ({
           ...ch,
           subtopics: chapterSubtopics.filter((s) => s.chapterId === ch.id),
-          lessons: chapterLessons
+          lessons: visibleLessons
             .filter((l) => l.chapterId === ch.id)
             .map((l) => ({
               id: l.id,
               title: l.title,
               summary: l.summary,
               durationSeconds: l.durationSeconds,
-              isFreePreview: false,
+              isFreePreview: l.isFreePreview,
               subtopicId: l.subtopicId,
               interactionCount: interactionCountByLesson.get(l.id) || 0,
             })),
@@ -370,6 +608,13 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
   app.get('/api/public/demo-lesson', async (_req, res) => {
     try {
+      if (!(await isWebsiteSectionEnabled('free_demo_videos'))) {
+        res.status(403).json({
+          error: 'Free demo videos are currently disabled by administrator.',
+          sectionDisabled: true,
+        });
+        return;
+      }
       const [course] = await db
         .select()
         .from(courses)
@@ -396,6 +641,14 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         .orderBy(asc(lessons.sortOrder))
         .limit(1);
 
+      if (!lesson || !lesson.isPublished) {
+        res.status(403).json({
+          error: 'Landing preview video is currently hidden by administrator.',
+          sectionDisabled: true,
+        });
+        return;
+      }
+
       res.json({ lessonId: lesson.id, courseSlug: course.slug });
     } catch (err) {
       console.error('Demo lesson lookup failed:', err);
@@ -405,6 +658,13 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
   app.post('/api/public/contact', rateLimit(15, 60_000), async (req, res) => {
     try {
+      if (!(await isWebsiteSectionEnabled('contact_us'))) {
+        res.status(403).json({
+          error: 'Contact form submissions are currently disabled by administrator.',
+          sectionDisabled: true,
+        });
+        return;
+      }
       const { name, email, classInterest, message } = req.body ?? {};
       if (!name || !email || !message) {
         res.status(400).json({ error: 'Name, email, and message are required.' });
@@ -751,6 +1011,19 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         return;
       }
 
+      const staff = isStaffRole(req.userProfile?.roleName);
+      if (!staff) {
+        const [curriculumRow] = await db
+          .select()
+          .from(curricula)
+          .where(eq(curricula.id, course.curriculumId))
+          .limit(1);
+        if (!course.isPublished || !curriculumRow?.isActive) {
+          res.status(403).json({ error: 'This course is currently private.' });
+          return;
+        }
+      }
+
       const access = await assertClassAccessForUser({
         userProfile: req.userProfile,
         targetClassId: course.classId,
@@ -768,24 +1041,56 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       const courseChapters = await db
         .select()
         .from(chapters)
-        .where(eq(chapters.courseId, course.id))
+        .where(
+          staff
+            ? eq(chapters.courseId, course.id)
+            : and(eq(chapters.courseId, course.id), eq(chapters.isPublished, true))
+        )
         .orderBy(asc(chapters.sortOrder));
       const chIds = courseChapters.map((c) => c.id);
 
       const [chSubtopics, chLessons, chAssessments] = chIds.length
         ? await Promise.all([
-            db.select().from(subtopics).where(inArray(subtopics.chapterId, chIds)).orderBy(asc(subtopics.sortOrder)),
-            db.select().from(lessons).where(inArray(lessons.chapterId, chIds)).orderBy(asc(lessons.sortOrder)),
-            db.select().from(assessments).where(inArray(assessments.chapterId, chIds)),
+            db
+              .select()
+              .from(subtopics)
+              .where(
+                staff
+                  ? inArray(subtopics.chapterId, chIds)
+                  : and(inArray(subtopics.chapterId, chIds), eq(subtopics.isPublished, true))
+              )
+              .orderBy(asc(subtopics.sortOrder)),
+            db
+              .select()
+              .from(lessons)
+              .where(
+                staff
+                  ? inArray(lessons.chapterId, chIds)
+                  : and(inArray(lessons.chapterId, chIds), eq(lessons.isPublished, true))
+              )
+              .orderBy(asc(lessons.sortOrder)),
+            db
+              .select()
+              .from(assessments)
+              .where(
+                staff
+                  ? inArray(assessments.chapterId, chIds)
+                  : and(inArray(assessments.chapterId, chIds), eq(assessments.isPublished, true))
+              ),
           ])
         : [[], [], []];
+
+      const publishedSubIds = new Set(chSubtopics.map((s) => s.id));
+      const visibleLessons = staff
+        ? chLessons
+        : chLessons.filter((l) => !l.subtopicId || publishedSubIds.has(l.subtopicId));
 
       res.json({
         course,
         chapters: courseChapters.map((ch) => ({
           ...ch,
           subtopics: chSubtopics.filter((s) => s.chapterId === ch.id),
-          lessons: chLessons.filter((l) => l.chapterId === ch.id),
+          lessons: visibleLessons.filter((l) => l.chapterId === ch.id),
           assessments: chAssessments
             .filter((a) => a.chapterId === ch.id)
             .map((a) => ({
@@ -824,6 +1129,19 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         return;
       }
 
+      const staff = isStaffRole(req.userProfile?.roleName);
+      if (!staff) {
+        const [curriculumRow] = await db
+          .select()
+          .from(curricula)
+          .where(eq(curricula.id, course.curriculumId))
+          .limit(1);
+        if (!chapter.isPublished || !course.isPublished || !curriculumRow?.isActive) {
+          res.status(403).json({ error: 'This chapter is currently private.' });
+          return;
+        }
+      }
+
       const access = await assertClassAccessForUser({
         userProfile: req.userProfile,
         targetClassId: course.classId,
@@ -839,16 +1157,44 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       }
 
       const [chSubtopics, chLessons, chAssessments] = await Promise.all([
-        db.select().from(subtopics).where(eq(subtopics.chapterId, chapter.id)).orderBy(asc(subtopics.sortOrder)),
-        db.select().from(lessons).where(eq(lessons.chapterId, chapter.id)).orderBy(asc(lessons.sortOrder)),
-        db.select().from(assessments).where(eq(assessments.chapterId, chapter.id)),
+        db
+          .select()
+          .from(subtopics)
+          .where(
+            staff
+              ? eq(subtopics.chapterId, chapter.id)
+              : and(eq(subtopics.chapterId, chapter.id), eq(subtopics.isPublished, true))
+          )
+          .orderBy(asc(subtopics.sortOrder)),
+        db
+          .select()
+          .from(lessons)
+          .where(
+            staff
+              ? eq(lessons.chapterId, chapter.id)
+              : and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true))
+          )
+          .orderBy(asc(lessons.sortOrder)),
+        db
+          .select()
+          .from(assessments)
+          .where(
+            staff
+              ? eq(assessments.chapterId, chapter.id)
+              : and(eq(assessments.chapterId, chapter.id), eq(assessments.isPublished, true))
+          ),
       ]);
+
+      const publishedSubIds = new Set(chSubtopics.map((s) => s.id));
+      const visibleLessons = staff
+        ? chLessons
+        : chLessons.filter((l) => !l.subtopicId || publishedSubIds.has(l.subtopicId));
 
       res.json({
         chapter,
         course,
         subtopics: chSubtopics,
-        lessons: chLessons,
+        lessons: visibleLessons,
         assessments: chAssessments.map((a) => ({
           id: a.id,
           title: a.title,
@@ -867,12 +1213,13 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
   app.get('/api/student/units/:unitId', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = req.userProfile!;
+      const staff = isStaffRole(user.roleName);
       const [chapter] = await db
         .select()
         .from(chapters)
         .where(eq(chapters.id, req.params.unitId))
         .limit(1);
-      if (!chapter) {
+      if (!chapter || (!staff && !chapter.isPublished)) {
         res.status(404).json({ error: 'Unit not found.' });
         return;
       }
@@ -882,7 +1229,10 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         .from(courses)
         .where(eq(courses.id, chapter.courseId))
         .limit(1);
-      if (!course || !course.isPublished) {
+      const [curriculumRow] = course
+        ? await db.select().from(curricula).where(eq(curricula.id, course.curriculumId)).limit(1)
+        : [];
+      if (!course || (!staff && (!course.isPublished || !curriculumRow?.isActive))) {
         res.status(404).json({ error: 'Course not found.' });
         return;
       }
@@ -907,22 +1257,47 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       const courseChapters = await db
         .select()
         .from(chapters)
-        .where(eq(chapters.courseId, course.id))
+        .where(
+          staff
+            ? eq(chapters.courseId, course.id)
+            : and(eq(chapters.courseId, course.id), eq(chapters.isPublished, true))
+        )
         .orderBy(asc(chapters.sortOrder));
       const unitIndex = Math.max(0, courseChapters.findIndex((c) => c.id === chapter.id));
 
-      const [chSubtopics, chLessons, chAssessments] = await Promise.all([
-        db.select().from(subtopics).where(eq(subtopics.chapterId, chapter.id)).orderBy(asc(subtopics.sortOrder)),
+      const [chSubtopics, rawChLessons, chAssessments] = await Promise.all([
+        db
+          .select()
+          .from(subtopics)
+          .where(
+            staff
+              ? eq(subtopics.chapterId, chapter.id)
+              : and(eq(subtopics.chapterId, chapter.id), eq(subtopics.isPublished, true))
+          )
+          .orderBy(asc(subtopics.sortOrder)),
         db
           .select()
           .from(lessons)
-          .where(and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true)))
+          .where(
+            staff
+              ? eq(lessons.chapterId, chapter.id)
+              : and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true))
+          )
           .orderBy(asc(lessons.sortOrder)),
         db
           .select()
           .from(assessments)
-          .where(and(eq(assessments.chapterId, chapter.id), eq(assessments.isPublished, true))),
+          .where(
+            staff
+              ? eq(assessments.chapterId, chapter.id)
+              : and(eq(assessments.chapterId, chapter.id), eq(assessments.isPublished, true))
+          ),
       ]);
+
+      const publishedSubIds = new Set(chSubtopics.map((s) => s.id));
+      const chLessons = staff
+        ? rawChLessons
+        : rawChLessons.filter((l) => !l.subtopicId || publishedSubIds.has(l.subtopicId));
 
       const lessonIds = chLessons.map((l) => l.id);
       const assessmentIds = chAssessments.map((a) => a.id);
@@ -1039,12 +1414,13 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
   app.get('/api/student/subtopics/:subtopicId', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = req.userProfile!;
+      const staff = isStaffRole(user.roleName);
       const [sub] = await db
         .select()
         .from(subtopics)
         .where(eq(subtopics.id, req.params.subtopicId))
         .limit(1);
-      if (!sub) {
+      if (!sub || (!staff && !sub.isPublished)) {
         res.status(404).json({ error: 'Subtopic not found.' });
         return;
       }
@@ -1054,7 +1430,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         .from(chapters)
         .where(eq(chapters.id, sub.chapterId))
         .limit(1);
-      if (!chapter) {
+      if (!chapter || (!staff && !chapter.isPublished)) {
         res.status(404).json({ error: 'Unit not found.' });
         return;
       }
@@ -1064,7 +1440,10 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         .from(courses)
         .where(eq(courses.id, chapter.courseId))
         .limit(1);
-      if (!course || !course.isPublished) {
+      const [curriculumRow] = course
+        ? await db.select().from(curricula).where(eq(curricula.id, course.curriculumId)).limit(1)
+        : [];
+      if (!course || (!staff && (!course.isPublished || !curriculumRow?.isActive))) {
         res.status(404).json({ error: 'Course not found.' });
         return;
       }
@@ -1086,19 +1465,48 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       }
 
       const [subj] = await db.select().from(subjects).where(eq(subjects.id, course.subjectId)).limit(1);
-      const [courseChapters, chSubtopics, chLessons, chAssessments] = await Promise.all([
-        db.select().from(chapters).where(eq(chapters.courseId, course.id)).orderBy(asc(chapters.sortOrder)),
-        db.select().from(subtopics).where(eq(subtopics.chapterId, chapter.id)).orderBy(asc(subtopics.sortOrder)),
+      const [courseChapters, chSubtopics, rawChLessons, chAssessments] = await Promise.all([
+        db
+          .select()
+          .from(chapters)
+          .where(
+            staff
+              ? eq(chapters.courseId, course.id)
+              : and(eq(chapters.courseId, course.id), eq(chapters.isPublished, true))
+          )
+          .orderBy(asc(chapters.sortOrder)),
+        db
+          .select()
+          .from(subtopics)
+          .where(
+            staff
+              ? eq(subtopics.chapterId, chapter.id)
+              : and(eq(subtopics.chapterId, chapter.id), eq(subtopics.isPublished, true))
+          )
+          .orderBy(asc(subtopics.sortOrder)),
         db
           .select()
           .from(lessons)
-          .where(and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true)))
+          .where(
+            staff
+              ? eq(lessons.chapterId, chapter.id)
+              : and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true))
+          )
           .orderBy(asc(lessons.sortOrder)),
         db
           .select()
           .from(assessments)
-          .where(and(eq(assessments.chapterId, chapter.id), eq(assessments.isPublished, true))),
+          .where(
+            staff
+              ? eq(assessments.chapterId, chapter.id)
+              : and(eq(assessments.chapterId, chapter.id), eq(assessments.isPublished, true))
+          ),
       ]);
+
+      const publishedSubIds = new Set(chSubtopics.map((s) => s.id));
+      const chLessons = staff
+        ? rawChLessons
+        : rawChLessons.filter((l) => !l.subtopicId || publishedSubIds.has(l.subtopicId));
 
       const unitIndex = Math.max(0, courseChapters.findIndex((c) => c.id === chapter.id));
       const lessonIds = chLessons.map((l) => l.id);
@@ -1235,6 +1643,14 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         return;
       }
 
+      const isStaff =
+        req.userProfile && isStaffRole(req.userProfile.roleName);
+
+      if (!isStaff && !isLessonPubliclyVisible(hierarchy)) {
+        res.status(403).json({ error: 'This lesson is currently private or not yet published.' });
+        return;
+      }
+
       const access = await assertClassAccessForUser({
         userProfile: req.userProfile,
         targetClassId: hierarchy.course.classId,
@@ -1286,16 +1702,24 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         return;
       }
 
-      if (!hierarchy.isPublicSample) {
-        if (payload.userId === 'public-sample') {
-          res.status(403).json({ error: 'Subscription required for this class lesson.' });
-          return;
-        }
-        const [tokenUser] = await db
+      let tokenUser: typeof profiles.$inferSelect | null = null;
+      if (payload.userId !== 'public-sample') {
+        const [found] = await db
           .select()
           .from(profiles)
           .where(eq(profiles.id, payload.userId))
           .limit(1);
+        tokenUser = found ?? null;
+      }
+
+      const isStaffToken = tokenUser && isStaffRole(tokenUser.roleName);
+
+      if (!isStaffToken && !isLessonPubliclyVisible(hierarchy)) {
+        res.status(403).json({ error: 'This lesson is currently private and unavailable to students.' });
+        return;
+      }
+
+      if (!hierarchy.isPublicSample) {
         if (!tokenUser || !tokenUser.isActive) {
           res.status(403).json({ error: 'Invalid playback session.' });
           return;
@@ -1321,40 +1745,20 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         return;
       }
 
+      if (/^https?:\/\//i.test(video.videoUrl)) {
+        res.redirect(302, video.videoUrl);
+        return;
+      }
+
       const relPath = video.videoUrl.replace(/^\/+/, '');
       const filePath = path.resolve(process.cwd(), 'public', relPath);
       const publicVideosDir = path.resolve(process.cwd(), 'public', 'videos');
-      if (!filePath.startsWith(publicVideosDir) || !fs.existsSync(filePath)) {
+      if (!filePath.startsWith(publicVideosDir + path.sep) || !fs.existsSync(filePath)) {
         res.status(404).json({ error: 'Video stream source unavailable.' });
         return;
       }
 
-      const stat = fs.statSync(filePath);
-      const fileSize = stat.size;
-      const range = req.headers.range;
-
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Content-Type', 'video/mp4');
-
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        if (Number.isNaN(start) || start >= fileSize || end >= fileSize) {
-          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-          return;
-        }
-        const chunkSize = end - start + 1;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-        res.setHeader('Content-Length', String(chunkSize));
-        fs.createReadStream(filePath, { start, end }).pipe(res);
-        return;
-      }
-
-      res.setHeader('Content-Length', String(fileSize));
-      fs.createReadStream(filePath).pipe(res);
+      streamRangeVideoFile(req, res, filePath);
     } catch (err) {
       console.error('Video stream error:', err);
       res.status(500).json({ error: 'Failed to stream lesson video.' });
@@ -1371,6 +1775,16 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
       const { lesson, chapter, course, classInfo, isPublicSample } = hierarchy;
       const user = req.userProfile;
+      const isStaffUser = user && isStaffRole(user.roleName);
+
+      if (!isStaffUser && !isLessonPubliclyVisible(hierarchy)) {
+        res.status(403).json({
+          error: 'This lesson is currently private and not available to students.',
+          classId: course.classId,
+          classNumber: classInfo?.gradeNumber ?? null,
+        });
+        return;
+      }
 
       const access = await assertClassAccessForUser({
         userProfile: user,
@@ -1454,11 +1868,27 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
           .where(and(eq(studentAnswers.studentId, user.id), eq(studentAnswers.lessonId, lesson.id)));
       }
 
-      const siblingLessons = await db
-        .select()
-        .from(lessons)
-        .where(eq(lessons.chapterId, chapter.id))
-        .orderBy(asc(lessons.sortOrder));
+      const [rawSiblingLessons, publishedChapterSubtopics] = await Promise.all([
+        db
+          .select()
+          .from(lessons)
+          .where(
+            isStaffUser
+              ? eq(lessons.chapterId, chapter.id)
+              : and(eq(lessons.chapterId, chapter.id), eq(lessons.isPublished, true))
+          )
+          .orderBy(asc(lessons.sortOrder)),
+        isStaffUser
+          ? Promise.resolve([])
+          : db
+              .select()
+              .from(subtopics)
+              .where(and(eq(subtopics.chapterId, chapter.id), eq(subtopics.isPublished, true))),
+      ]);
+      const publishedSubSet = new Set(publishedChapterSubtopics.map((s) => s.id));
+      const siblingLessons = isStaffUser
+        ? rawSiblingLessons
+        : rawSiblingLessons.filter((l) => !l.subtopicId || publishedSubSet.has(l.subtopicId));
 
       const playbackToken = signPlaybackToken(
         {
@@ -1507,6 +1937,11 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         const hierarchy = await resolveLessonHierarchy(lessonId);
         if (!hierarchy) {
           res.status(404).json({ error: 'Lesson not found.' });
+          return;
+        }
+        const isStaff = user && isStaffRole(user.roleName);
+        if (!isStaff && !isLessonPubliclyVisible(hierarchy)) {
+          res.status(403).json({ error: 'Private or draft lessons cannot be submitted by students.' });
           return;
         }
         const access = await assertClassAccessForUser({
@@ -1699,6 +2134,11 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         res.status(404).json({ error: 'Lesson not found.' });
         return;
       }
+      const isStaff = isStaffRole(user.roleName);
+      if (!isStaff && !isLessonPubliclyVisible(hierarchy)) {
+        res.status(403).json({ error: 'Private or draft lessons cannot record student progress.' });
+        return;
+      }
       const access = await assertClassAccessForUser({
         userProfile: user,
         targetClassId: hierarchy.course.classId,
@@ -1774,6 +2214,17 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         res.status(404).json({ error: 'Assessment not found.' });
         return;
       }
+      const staff = isStaffRole(req.userProfile?.roleName);
+      if (
+        !staff &&
+        (!hierarchy.assessment.isPublished ||
+          (hierarchy.chapter && !hierarchy.chapter.isPublished) ||
+          (hierarchy.course && !hierarchy.course.isPublished) ||
+          (hierarchy.curriculum && !hierarchy.curriculum.isActive))
+      ) {
+        res.status(403).json({ error: 'This assessment is currently private.' });
+        return;
+      }
       const access = await assertClassAccessForUser({
         userProfile: req.userProfile,
         targetClassId: hierarchy.assessment.classId,
@@ -1826,6 +2277,17 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       const hierarchy = await resolveAssessmentHierarchy(req.params.id);
       if (!hierarchy) {
         res.status(404).json({ error: 'Assessment not found.' });
+        return;
+      }
+      const staff = isStaffRole(user.roleName);
+      if (
+        !staff &&
+        (!hierarchy.assessment.isPublished ||
+          (hierarchy.chapter && !hierarchy.chapter.isPublished) ||
+          (hierarchy.course && !hierarchy.course.isPublished) ||
+          (hierarchy.curriculum && !hierarchy.curriculum.isActive))
+      ) {
+        res.status(403).json({ error: 'This assessment is currently private.' });
         return;
       }
       const access = await assertClassAccessForUser({
@@ -1922,8 +2384,8 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         db.select().from(classes).orderBy(asc(classes.gradeNumber)),
         db.select().from(curricula),
         db.select().from(subjects).orderBy(asc(subjects.name)),
-        db.select().from(chapters).orderBy(asc(chapters.sortOrder)),
-        db.select().from(subtopics).orderBy(asc(subtopics.sortOrder)),
+        db.select().from(chapters).where(eq(chapters.isPublished, true)).orderBy(asc(chapters.sortOrder)),
+        db.select().from(subtopics).where(eq(subtopics.isPublished, true)).orderBy(asc(subtopics.sortOrder)),
         db.select().from(lessons).where(eq(lessons.isPublished, true)).orderBy(asc(lessons.sortOrder)),
         db.select().from(videoInteractions),
         db.select().from(assessments).where(eq(assessments.isPublished, true)),
@@ -1944,6 +2406,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
       const classMap = new Map(allClasses.map((c) => [c.id, c]));
       const currMap = new Map(allCurricula.map((c) => [c.id, c]));
+      const publishedSubtopicIds = new Set(allSubtopics.map((s) => s.id));
       const subjectMap = new Map(allSubjects.map((s) => [s.id, s]));
       const planMap = new Map(allPlans.map((p) => [p.id, p]));
       const progByLesson = new Map(progressRows.map((p) => [p.lessonId, p]));
@@ -1971,9 +2434,9 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         }
       }
 
-      // Strictly filter courses to classes with ACTIVE subscriptions only
+      // Strictly filter courses to classes with ACTIVE subscriptions AND active curricula
       const accessibleCourses = allCourses
-        .filter((c) => activeClassIds.has(c.classId))
+        .filter((c) => activeClassIds.has(c.classId) && currMap.get(c.curriculumId)?.isActive !== false)
         .sort((a, b) => {
           const aGrade = classMap.get(a.classId)?.gradeNumber ?? 99;
           const bGrade = classMap.get(b.classId)?.gradeNumber ?? 99;
@@ -1992,7 +2455,9 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         const subj = subjectMap.get(c.subjectId) || null;
         const chs = allChapters.filter((ch) => ch.courseId === c.id);
         const chIds = new Set(chs.map((ch) => ch.id));
-        const lsns = allLessons.filter((l) => chIds.has(l.chapterId));
+        const lsns = allLessons.filter(
+          (l) => chIds.has(l.chapterId) && (!l.subtopicId || publishedSubtopicIds.has(l.subtopicId))
+        );
         const completedCount = lsns.filter((l) => progByLesson.get(l.id)?.isCompleted).length;
 
         const courseUnits: ProgressUnitItem[] = chs.map((ch, idx) => {
@@ -2370,20 +2835,25 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
   // 5. CLASS-WISE SUBSCRIPTION & RAZORPAY PAYMENT ROUTES
   // ---------------------------------------------------------------------------
   async function loadEnrichedClassPlans() {
-    const [allPlans, allClasses, allCourses, allChapters, allLessons] = await Promise.all([
+    const [allPlans, allClasses, allCurricula, allCourses, allChapters, allSubtopics, allLessons] = await Promise.all([
       db.select().from(plans),
       db.select().from(classes).orderBy(asc(classes.gradeNumber)),
+      db.select().from(curricula),
       db.select().from(courses).where(and(eq(courses.isPublished, true), ne(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG))),
-      db.select().from(chapters),
-      db.select().from(lessons),
+      db.select().from(chapters).where(eq(chapters.isPublished, true)),
+      db.select().from(subtopics).where(eq(subtopics.isPublished, true)),
+      db.select().from(lessons).where(eq(lessons.isPublished, true)),
     ]);
 
     const classMap = new Map(allClasses.map((c) => [c.id, c]));
-    const courseById = new Map(allCourses.map((c) => [c.id, c]));
+    const publicCourses = allCourses.filter((c) => isCourseEffectivelyPublic(c, allCurricula));
+    const courseById = new Map(publicCourses.map((c) => [c.id, c]));
     const chCourseMap = new Map(allChapters.map((ch) => [ch.id, ch.courseId]));
+    const publishedSubIds = new Set(allSubtopics.map((s) => s.id));
 
     const lessonCountByClass = new Map<string, number>();
     for (const l of allLessons) {
+      if (l.subtopicId && !publishedSubIds.has(l.subtopicId)) continue;
       const cId = chCourseMap.get(l.chapterId);
       const crs = cId ? courseById.get(cId) : undefined;
       if (crs) {
@@ -2395,7 +2865,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       .filter((p) => p.classId !== null)
       .map((p) => {
         const cls = classMap.get(p.classId!) || null;
-        const clsCourses = allCourses.filter((c) => c.classId === p.classId);
+        const clsCourses = publicCourses.filter((c) => c.classId === p.classId);
         return {
           ...p,
           classInfo: cls,
@@ -2972,6 +3442,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
       const [
         allProfiles,
+        allCurricula,
         allClasses,
         allCourses,
         allLessons,
@@ -2986,6 +3457,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         allInquiries,
       ] = await Promise.all([
         db.select().from(profiles),
+        db.select().from(curricula),
         db.select().from(classes).orderBy(asc(classes.gradeNumber)),
         db.select().from(courses).where(ne(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG)),
         db.select().from(lessons),
@@ -3090,7 +3562,7 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         metrics: {
           totalStudents: students.length,
           activeStudents,
-          enrolledCourses: allCourses.filter((c) => c.isPublished).length,
+          enrolledCourses: allCourses.filter((c) => isCourseEffectivelyPublic(c, allCurricula)).length,
           publishedLessons,
           videoCompletionRate,
           activityCompletionRate: allInteractions.length
@@ -3190,13 +3662,17 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
           classId: String(classId),
           subjectId: String(subjectId),
           thumbnailUrl: String(thumbnailUrl || '/src/assets/images/class_middle_puzzles_1796469964022.jpg'),
-          isPublished: Boolean(isPublished ?? true),
+          isPublished: isPublished !== undefined ? Boolean(isPublished) : true,
           isFreeDemo: false,
         })
         .returning();
 
-      await writeAuditLog(req.userProfile!.id, 'CREATE_COURSE', 'course', created.id, { title: created.title });
-      res.status(201).json({ course: created });
+      const syncedPlans = await syncPlansVisibilityForClassIds([created.classId], req.userProfile!.id);
+      await writeAuditLog(req.userProfile!.id, 'CREATE_COURSE', 'course', created.id, {
+        title: created.title,
+        isPublished: created.isPublished,
+      });
+      res.status(201).json({ course: created, syncedPlans });
     } catch (err) {
       console.error('Create course error:', err);
       res.status(500).json({ error: 'Failed to create course.' });
@@ -3205,38 +3681,203 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
 
   app.patch('/api/admin/courses/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
     try {
-      const { title, description, isPublished } = req.body ?? {};
+      const { title, description, isPublished, thumbnailUrl, isFreeDemo } = req.body ?? {};
       const [updated] = await db
         .update(courses)
         .set({
-          ...(title !== undefined ? { title: String(title) } : {}),
-          ...(description !== undefined ? { description: String(description) } : {}),
+          ...(title !== undefined ? { title: String(title).trim() } : {}),
+          ...(description !== undefined ? { description: String(description).trim() } : {}),
+          ...(thumbnailUrl !== undefined ? { thumbnailUrl: String(thumbnailUrl).trim() } : {}),
+          ...(isFreeDemo !== undefined ? { isFreeDemo: Boolean(isFreeDemo) } : {}),
           ...(isPublished !== undefined ? { isPublished: Boolean(isPublished) } : {}),
         })
         .where(eq(courses.id, req.params.id))
         .returning();
-      await writeAuditLog(req.userProfile!.id, 'UPDATE_COURSE', 'course', req.params.id);
-      res.json({ course: updated });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+
+      const syncedPlans =
+        isPublished !== undefined
+          ? await syncPlansVisibilityForClassIds([updated.classId], req.userProfile!.id)
+          : [];
+
+      await writeAuditLog(req.userProfile!.id, 'UPDATE_COURSE', 'course', req.params.id, {
+        ...(isPublished !== undefined ? { isPublished: updated.isPublished } : {}),
+      });
+      res.json({ course: updated, syncedPlans });
     } catch (err) {
       console.error('Update course error:', err);
       res.status(500).json({ error: 'Failed to update course.' });
     }
   });
 
-  app.post('/api/admin/chapters', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+  app.delete('/api/admin/courses/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
     try {
-      const { courseId, title, description, sortOrder } = req.body ?? {};
+      const courseId = req.params.id;
+      const [existingCourse] = await db.select().from(courses).where(eq(courses.id, courseId)).limit(1);
+      if (!existingCourse) {
+        res.status(404).json({ error: 'Course not found.' });
+        return;
+      }
+      // Safe deletion check: prevent deleting course if chapters exist
+      const linkedChapters = await db.select().from(chapters).where(eq(chapters.courseId, courseId));
+      if (linkedChapters.length > 0) {
+        res.status(400).json({
+          error: `Cannot delete class course: It contains ${linkedChapters.length} chapter(s). Please delete or move all chapters first.`,
+        });
+        return;
+      }
+      await db.delete(courses).where(eq(courses.id, courseId));
+      const syncedPlans = await syncPlansVisibilityForClassIds([existingCourse.classId], req.userProfile!.id);
+      await writeAuditLog(req.userProfile!.id, 'DELETE_COURSE', 'course', courseId);
+      res.json({ ok: true, syncedPlans });
+    } catch (err) {
+      console.error('Delete course error:', err);
+      res.status(500).json({ error: 'Failed to delete course.' });
+    }
+  });
+
+  // Curricula Management
+  app.post('/api/admin/curricula', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { code, name, description, isActive } = req.body ?? {};
+      if (!code || !name) {
+        res.status(400).json({ error: 'Curriculum code and name are required.' });
+        return;
+      }
+      const cleanCode = String(code).trim().toUpperCase();
+      const existing = await db.select().from(curricula).where(eq(curricula.code, cleanCode)).limit(1);
+      if (existing.length > 0) {
+        res.status(400).json({ error: `Curriculum code "${cleanCode}" already exists.` });
+        return;
+      }
+      const [created] = await db
+        .insert(curricula)
+        .values({
+          code: cleanCode,
+          name: String(name).trim(),
+          description: String(description || 'Standard K-10 educational curriculum').trim(),
+          isActive: isActive !== undefined ? Boolean(isActive) : true,
+        })
+        .returning();
+      await writeAuditLog(req.userProfile!.id, 'CREATE_CURRICULUM', 'curriculum', created.id, { name: created.name });
+      res.status(201).json({ curriculum: created });
+    } catch (err) {
+      console.error('Create curriculum error:', err);
+      res.status(500).json({ error: 'Failed to create curriculum.' });
+    }
+  });
+
+  app.patch('/api/admin/curricula/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { name, description, isActive } = req.body ?? {};
+      const [updated] = await db
+        .update(curricula)
+        .set({
+          ...(name !== undefined ? { name: String(name).trim() } : {}),
+          ...(description !== undefined ? { description: String(description).trim() } : {}),
+          ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+        })
+        .where(eq(curricula.id, req.params.id))
+        .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Curriculum not found.' });
+        return;
+      }
+
+      let syncedPlans: Array<{ id: string; name: string; classId: string | null; isActive: boolean }> = [];
+      if (isActive !== undefined) {
+        const linkedCourses = await db
+          .select()
+          .from(courses)
+          .where(and(eq(courses.curriculumId, updated.id), ne(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG)));
+        syncedPlans = await syncPlansVisibilityForClassIds(
+          linkedCourses.map((c) => c.classId),
+          req.userProfile!.id
+        );
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'UPDATE_CURRICULUM', 'curriculum', req.params.id, {
+        ...(isActive !== undefined ? { isActive: updated.isActive, syncedPlansCount: syncedPlans.length } : {}),
+      });
+      res.json({ curriculum: updated, syncedPlans });
+    } catch (err) {
+      console.error('Update curriculum error:', err);
+      res.status(500).json({ error: 'Failed to update curriculum.' });
+    }
+  });
+
+  app.delete('/api/admin/curricula/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const currId = req.params.id;
+      // Safe deletion check: prevent deleting if class courses exist
+      const linkedCourses = await db.select().from(courses).where(eq(courses.curriculumId, currId));
+      if (linkedCourses.length > 0) {
+        res.status(400).json({
+          error: `Cannot delete curriculum: ${linkedCourses.length} class course(s) are linked to it. Please delete or reassign them first.`,
+        });
+        return;
+      }
+      const linkedProfiles = await db.select().from(profiles).where(eq(profiles.curriculumId, currId));
+      if (linkedProfiles.length > 0) {
+        res.status(400).json({
+          error: `Cannot delete curriculum: ${linkedProfiles.length} student profile(s) are enrolled in it.`,
+        });
+        return;
+      }
+      await db.delete(curricula).where(eq(curricula.id, currId));
+      await writeAuditLog(req.userProfile!.id, 'DELETE_CURRICULUM', 'curriculum', currId);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete curriculum error:', err);
+      res.status(500).json({ error: 'Failed to delete curriculum.' });
+    }
+  });
+
+  // Class Management (Metadata updates)
+  app.patch('/api/admin/classes/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { name, ageBand, description, isActive } = req.body ?? {};
+      const [updated] = await db
+        .update(classes)
+        .set({
+          ...(name !== undefined ? { name: String(name).trim() } : {}),
+          ...(ageBand !== undefined ? { ageBand: String(ageBand).trim() } : {}),
+          ...(description !== undefined ? { description: String(description).trim() } : {}),
+          ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+        })
+        .where(eq(classes.id, req.params.id))
+        .returning();
+      await writeAuditLog(req.userProfile!.id, 'UPDATE_CLASS', 'class', req.params.id);
+      res.json({ class: updated });
+    } catch (err) {
+      console.error('Update class error:', err);
+      res.status(500).json({ error: 'Failed to update class.' });
+    }
+  });
+
+  // Chapters Management
+  app.post('/api/admin/chapters', requireAuth, requireRole(['super_admin', 'teacher']), async (req: AuthRequest, res) => {
+    try {
+      const { courseId, title, description, thumbnailUrl, sortOrder, isPublished } = req.body ?? {};
       if (!courseId || !title) {
         res.status(400).json({ error: 'Course and chapter title are required.' });
         return;
       }
+      const existingChapters = await db.select().from(chapters).where(eq(chapters.courseId, String(courseId)));
       const [created] = await db
         .insert(chapters)
         .values({
           courseId: String(courseId),
           title: String(title).trim(),
           description: String(description || 'Chapter concepts and practice').trim(),
-          sortOrder: Number(sortOrder || 1),
+          thumbnailUrl: String(thumbnailUrl || '/src/assets/images/class_middle_puzzles_1796469964022.jpg'),
+          isPublished: isPublished !== undefined ? Boolean(isPublished) : true,
+          sortOrder: sortOrder !== undefined ? Number(sortOrder) : existingChapters.length + 1,
         })
         .returning();
       await writeAuditLog(req.userProfile!.id, 'CREATE_CHAPTER', 'chapter', created.id);
@@ -3244,6 +3885,55 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
     } catch (err) {
       console.error('Create chapter error:', err);
       res.status(500).json({ error: 'Failed to create chapter.' });
+    }
+  });
+
+  app.patch('/api/admin/chapters/:id', requireAuth, requireRole(['super_admin', 'teacher']), async (req: AuthRequest, res) => {
+    try {
+      const { title, description, thumbnailUrl, isPublished, sortOrder } = req.body ?? {};
+      const [updated] = await db
+        .update(chapters)
+        .set({
+          ...(title !== undefined ? { title: String(title).trim() } : {}),
+          ...(description !== undefined ? { description: String(description).trim() } : {}),
+          ...(thumbnailUrl !== undefined ? { thumbnailUrl: String(thumbnailUrl).trim() } : {}),
+          ...(isPublished !== undefined ? { isPublished: Boolean(isPublished) } : {}),
+          ...(sortOrder !== undefined ? { sortOrder: Number(sortOrder) } : {}),
+        })
+        .where(eq(chapters.id, req.params.id))
+        .returning();
+      await writeAuditLog(req.userProfile!.id, 'UPDATE_CHAPTER', 'chapter', req.params.id);
+      res.json({ chapter: updated });
+    } catch (err) {
+      console.error('Update chapter error:', err);
+      res.status(500).json({ error: 'Failed to update chapter.' });
+    }
+  });
+
+  app.delete('/api/admin/chapters/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const chapterId = req.params.id;
+      // Safe deletion check: prevent deleting if subtopics or lessons exist
+      const linkedSubs = await db.select().from(subtopics).where(eq(subtopics.chapterId, chapterId));
+      if (linkedSubs.length > 0) {
+        res.status(400).json({
+          error: `Cannot delete chapter: It contains ${linkedSubs.length} subtopic(s). Please delete or move all subtopics first.`,
+        });
+        return;
+      }
+      const linkedLessons = await db.select().from(lessons).where(eq(lessons.chapterId, chapterId));
+      if (linkedLessons.length > 0) {
+        res.status(400).json({
+          error: `Cannot delete chapter: It contains ${linkedLessons.length} direct lesson(s). Please delete the lessons first.`,
+        });
+        return;
+      }
+      await db.delete(chapters).where(eq(chapters.id, chapterId));
+      await writeAuditLog(req.userProfile!.id, 'DELETE_CHAPTER', 'chapter', chapterId);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete chapter error:', err);
+      res.status(500).json({ error: 'Failed to delete chapter.' });
     }
   });
 
@@ -3290,6 +3980,1350 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
       res.status(500).json({ error: 'Failed to create lesson.' });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // Single-Page Video & Interactive Activity Creator Routes
+  // ---------------------------------------------------------------------------
+  app.get(
+    '/api/admin/video-config',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    (_req, res) => {
+      res.json(getVideoHostingConfig());
+    }
+  );
+
+  app.post(
+    '/api/admin/subtopics',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const { chapterId, title, description, isPublished } = req.body ?? {};
+        if (!chapterId || !title || !String(title).trim()) {
+          res.status(400).json({ error: 'Chapter and subtopic title are required.' });
+          return;
+        }
+        const [chapter] = await db
+          .select()
+          .from(chapters)
+          .where(eq(chapters.id, String(chapterId)))
+          .limit(1);
+        if (!chapter) {
+          res.status(404).json({ error: 'Selected chapter not found.' });
+          return;
+        }
+        const existingSubs = await db
+          .select()
+          .from(subtopics)
+          .where(eq(subtopics.chapterId, chapter.id));
+
+        const [created] = await db
+          .insert(subtopics)
+          .values({
+            chapterId: chapter.id,
+            title: String(title).trim(),
+            description: String(description || 'Subtopic video lessons & activities').trim(),
+            isPublished: isPublished !== undefined ? Boolean(isPublished) : true,
+            sortOrder: existingSubs.length + 1,
+          })
+          .returning();
+
+        await writeAuditLog(req.userProfile!.id, 'CREATE_SUBTOPIC', 'subtopic', created.id, {
+          chapterId: chapter.id,
+          title: created.title,
+        });
+        res.status(201).json({ subtopic: created });
+      } catch (err) {
+        console.error('Create subtopic error:', err);
+        res.status(500).json({ error: 'Failed to create subtopic.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/admin/subtopics/:id',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const { title, description, isPublished, sortOrder } = req.body ?? {};
+        const [updated] = await db
+          .update(subtopics)
+          .set({
+            ...(title !== undefined ? { title: String(title).trim() } : {}),
+            ...(description !== undefined ? { description: String(description).trim() } : {}),
+            ...(isPublished !== undefined ? { isPublished: Boolean(isPublished) } : {}),
+            ...(sortOrder !== undefined ? { sortOrder: Number(sortOrder) } : {}),
+          })
+          .where(eq(subtopics.id, req.params.id))
+          .returning();
+        await writeAuditLog(req.userProfile!.id, 'UPDATE_SUBTOPIC', 'subtopic', req.params.id);
+        res.json({ subtopic: updated });
+      } catch (err) {
+        console.error('Update subtopic error:', err);
+        res.status(500).json({ error: 'Failed to update subtopic.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/subtopics/:id',
+    requireAuth,
+    requireRole(['super_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const subtopicId = req.params.id;
+        // Safe deletion check: prevent deleting if lessons exist
+        const linkedLessons = await db.select().from(lessons).where(eq(lessons.subtopicId, subtopicId));
+        if (linkedLessons.length > 0) {
+          res.status(400).json({
+            error: `Cannot delete subtopic: It contains ${linkedLessons.length} video lesson(s). Please delete or move all videos first.`,
+          });
+          return;
+        }
+        await db.delete(subtopics).where(eq(subtopics.id, subtopicId));
+        await writeAuditLog(req.userProfile!.id, 'DELETE_SUBTOPIC', 'subtopic', subtopicId);
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Delete subtopic error:', err);
+        res.status(500).json({ error: 'Failed to delete subtopic.' });
+      }
+    }
+  );
+
+  // Video Management (Level 5)
+  app.post(
+    '/api/admin/videos',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const {
+          chapterId,
+          subtopicId,
+          title,
+          description,
+          videoUrl,
+          provider,
+          thumbnailUrl,
+          durationSeconds,
+          isFreePreview,
+          isPublished,
+          sortOrder,
+        } = req.body ?? {};
+
+        if (!chapterId || !title || !String(title).trim()) {
+          res.status(400).json({ error: 'Chapter and video title are required.' });
+          return;
+        }
+
+        const safeDuration = Number(durationSeconds) || 60;
+        const isFree = Boolean(isFreePreview);
+        const published = isPublished !== undefined ? Boolean(isPublished) : true;
+        const order = Number(sortOrder) || 0;
+
+        const [createdLesson] = await db
+          .insert(lessons)
+          .values({
+            chapterId: String(chapterId),
+            subtopicId: subtopicId ? String(subtopicId) : null,
+            title: String(title).trim(),
+            summary: String(description || title).trim(),
+            durationSeconds: safeDuration,
+            isFreePreview: isFree,
+            isPublished: published,
+            sortOrder: order,
+          })
+          .returning();
+
+        const [createdVideo] = await db
+          .insert(videos)
+          .values({
+            lessonId: createdLesson.id,
+            title: createdLesson.title,
+            description: createdLesson.summary,
+            provider: String(provider || 'html5_local'),
+            videoUrl: String(videoUrl || '/videos/fractions-lesson.mp4'),
+            thumbnailUrl: String(thumbnailUrl || '/src/assets/images/instructor_math_studio_1796469964825.jpg'),
+            durationSeconds: safeDuration,
+            isFreeDemo: isFree,
+            isPublished: published,
+            sortOrder: order,
+            processingStatus: 'ready',
+          })
+          .returning();
+
+        await writeAuditLog(req.userProfile!.id, 'CREATE_VIDEO', 'video', createdVideo.id, {
+          lessonId: createdLesson.id,
+          title: createdVideo.title,
+        });
+
+        res.status(201).json({ video: createdVideo, lesson: createdLesson });
+      } catch (err) {
+        console.error('Create video error:', err);
+        res.status(500).json({ error: 'Failed to create video.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/admin/videos/:id',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const videoId = req.params.id;
+        const {
+          title,
+          description,
+          videoUrl,
+          provider,
+          thumbnailUrl,
+          durationSeconds,
+          isFreePreview,
+          isPublished,
+          sortOrder,
+        } = req.body ?? {};
+
+        const [existingVideo] = await db.select().from(videos).where(eq(videos.id, videoId)).limit(1);
+        if (!existingVideo) {
+          res.status(404).json({ error: 'Video not found.' });
+          return;
+        }
+
+        const [updatedVideo] = await db
+          .update(videos)
+          .set({
+            ...(title !== undefined ? { title: String(title).trim() } : {}),
+            ...(description !== undefined ? { description: String(description).trim() } : {}),
+            ...(videoUrl !== undefined ? { videoUrl: String(videoUrl).trim() } : {}),
+            ...(provider !== undefined ? { provider: String(provider) } : {}),
+            ...(thumbnailUrl !== undefined ? { thumbnailUrl: String(thumbnailUrl).trim() } : {}),
+            ...(durationSeconds !== undefined ? { durationSeconds: Number(durationSeconds) } : {}),
+            ...(isFreePreview !== undefined ? { isFreeDemo: Boolean(isFreePreview) } : {}),
+            ...(isPublished !== undefined ? { isPublished: Boolean(isPublished) } : {}),
+            ...(sortOrder !== undefined ? { sortOrder: Number(sortOrder) } : {}),
+          })
+          .where(eq(videos.id, videoId))
+          .returning();
+
+        if (existingVideo.lessonId) {
+          await db
+            .update(lessons)
+            .set({
+              ...(title !== undefined ? { title: String(title).trim() } : {}),
+              ...(description !== undefined ? { summary: String(description).trim() } : {}),
+              ...(durationSeconds !== undefined ? { durationSeconds: Number(durationSeconds) } : {}),
+              ...(isFreePreview !== undefined ? { isFreePreview: Boolean(isFreePreview) } : {}),
+              ...(isPublished !== undefined ? { isPublished: Boolean(isPublished) } : {}),
+              ...(sortOrder !== undefined ? { sortOrder: Number(sortOrder) } : {}),
+            })
+            .where(eq(lessons.id, existingVideo.lessonId));
+        }
+
+        await writeAuditLog(req.userProfile!.id, 'UPDATE_VIDEO', 'video', videoId);
+        res.json({ video: updatedVideo });
+      } catch (err) {
+        console.error('Update video error:', err);
+        res.status(500).json({ error: 'Failed to update video.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/videos/:id',
+    requireAuth,
+    requireRole(['super_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const videoId = req.params.id;
+        const [existingVideo] = await db.select().from(videos).where(eq(videos.id, videoId)).limit(1);
+        if (!existingVideo) {
+          res.status(404).json({ error: 'Video not found.' });
+          return;
+        }
+        const lessonId = existingVideo.lessonId;
+        await db.delete(videos).where(eq(videos.id, videoId));
+        if (lessonId) {
+          await db.delete(videoInteractions).where(eq(videoInteractions.lessonId, lessonId));
+          await db.delete(lessons).where(eq(lessons.id, lessonId));
+        }
+        await writeAuditLog(req.userProfile!.id, 'DELETE_VIDEO', 'video', videoId, { lessonId });
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Delete video error:', err);
+        res.status(500).json({ error: 'Failed to delete video.' });
+      }
+    }
+  );
+
+  // Hierarchical Reordering
+  app.patch(
+    '/api/admin/reorder',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const { entityType, items } = req.body ?? {};
+        if (!entityType || !Array.isArray(items)) {
+          res.status(400).json({ error: 'Invalid reorder payload.' });
+          return;
+        }
+
+        await db.transaction(async (tx) => {
+          for (const item of items) {
+            if (!item.id || typeof item.sortOrder !== 'number') continue;
+            if (entityType === 'chapters') {
+              await tx.update(chapters).set({ sortOrder: item.sortOrder }).where(eq(chapters.id, item.id));
+            } else if (entityType === 'subtopics') {
+              await tx.update(subtopics).set({ sortOrder: item.sortOrder }).where(eq(subtopics.id, item.id));
+            } else if (entityType === 'videos') {
+              await tx.update(videos).set({ sortOrder: item.sortOrder }).where(eq(videos.id, item.id));
+            } else if (entityType === 'courses') {
+              await tx.update(courses).set({ sortOrder: item.sortOrder }).where(eq(courses.id, item.id));
+            }
+          }
+        });
+
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Reorder error:', err);
+        res.status(500).json({ error: 'Failed to update order.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/videos/upload',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const rawFilename = String(req.headers['x-file-name'] || 'lesson-video.mp4');
+        const safeBase = path.basename(rawFilename);
+        const rawExt = path.extname(safeBase).toLowerCase();
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+
+        const allowedExt = new Set(['.mp4', '.webm', '.mov']);
+        const ext = allowedExt.has(rawExt)
+          ? rawExt
+          : contentType.includes('webm')
+          ? '.webm'
+          : contentType.includes('quicktime')
+          ? '.mov'
+          : '.mp4';
+
+        const uploadDir = path.resolve(process.cwd(), 'public', 'videos', 'uploads');
+        fs.mkdirSync(uploadDir, { recursive: true });
+        const uniqueId = crypto.randomUUID();
+        const targetName = `${uniqueId}${ext}`;
+        const targetPath = path.resolve(uploadDir, targetName);
+        if (!targetPath.startsWith(uploadDir + path.sep)) {
+          res.status(400).json({ error: 'Invalid upload file path.' });
+          return;
+        }
+
+        const maxBytes = 250 * 1024 * 1024;
+        let receivedBytes = 0;
+        let aborted = false;
+
+        await new Promise<void>((resolve, reject) => {
+          const outStream = fs.createWriteStream(targetPath);
+          req.on('data', (chunk: Buffer) => {
+            if (aborted) return;
+            receivedBytes += chunk.length;
+            if (receivedBytes > maxBytes) {
+              aborted = true;
+              outStream.destroy();
+              fs.unlink(targetPath, () => {});
+              reject(new Error('PAYLOAD_TOO_LARGE'));
+              return;
+            }
+            outStream.write(chunk);
+          });
+          req.on('end', () => {
+            if (aborted) return;
+            outStream.end(() => resolve());
+          });
+          req.on('error', (err) => {
+            aborted = true;
+            outStream.destroy();
+            fs.unlink(targetPath, () => {});
+            reject(err);
+          });
+        });
+
+        if (receivedBytes === 0) {
+          fs.unlink(targetPath, () => {});
+          res.status(400).json({ error: 'Uploaded video file is empty.' });
+          return;
+        }
+
+        const localRelUrl = `/videos/uploads/${targetName}`;
+        let finalProvider = 'html5_local';
+        let finalVideoUrl = localRelUrl;
+        let providerVideoId: string = uniqueId;
+
+        // If Bunny Stream is configured on the server, forward upload securely without exposing credentials to browser
+        const bunnyApiKey = process.env.BUNNY_STREAM_API_KEY;
+        const bunnyLibraryId = process.env.BUNNY_LIBRARY_ID;
+        if (bunnyApiKey && bunnyLibraryId) {
+          try {
+            const createRes = await fetch(
+              `https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos`,
+              {
+                method: 'POST',
+                headers: {
+                  AccessKey: bunnyApiKey,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ title: safeBase.slice(0, 120) || 'Vees Square Lesson' }),
+              }
+            );
+            if (createRes.ok) {
+              const createdBunny = (await createRes.json()) as { guid?: string };
+              if (createdBunny.guid) {
+                const fileStream = fs.readFileSync(targetPath);
+                const putRes = await fetch(
+                  `https://video.bunnycdn.com/library/${encodeURIComponent(bunnyLibraryId)}/videos/${encodeURIComponent(createdBunny.guid)}`,
+                  {
+                    method: 'PUT',
+                    headers: {
+                      AccessKey: bunnyApiKey,
+                      'Content-Type': 'application/octet-stream',
+                    },
+                    body: fileStream,
+                  }
+                );
+                if (putRes.ok) {
+                  finalProvider = 'bunny_stream';
+                  providerVideoId = createdBunny.guid;
+                  const cdnHost = process.env.BUNNY_CDN_HOSTNAME;
+                  finalVideoUrl = cdnHost
+                    ? `https://${cdnHost}/${createdBunny.guid}/play_720p.mp4`
+                    : localRelUrl;
+                }
+              }
+            }
+          } catch (bunnyErr) {
+            console.warn('Bunny upload fallback to secure Studio local storage:', bunnyErr);
+          }
+        }
+
+        const previewScope = `admin-preview:${localRelUrl}`;
+        const previewToken = signPlaybackToken(
+          {
+            userId: req.userProfile!.id,
+            lessonId: previewScope,
+            classId: 'admin-preview',
+          },
+          getSessionSecret(),
+          2 * 60 * 60_000
+        );
+
+        await writeAuditLog(req.userProfile!.id, 'UPLOAD_VIDEO', 'video', providerVideoId, {
+          provider: finalProvider,
+          sizeBytes: receivedBytes,
+          filename: safeBase,
+        });
+
+        res.status(201).json({
+          provider: finalProvider,
+          providerVideoId,
+          videoUrl: finalVideoUrl,
+          previewUrl: `/api/admin/videos/stream-preview?url=${encodeURIComponent(localRelUrl)}&token=${encodeURIComponent(previewToken)}`,
+          filename: safeBase,
+          sizeBytes: receivedBytes,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+          res.status(413).json({ error: 'Video exceeds the 250 MB upload limit.' });
+          return;
+        }
+        console.error('Admin video upload error:', err);
+        res.status(500).json({ error: 'Video upload failed. Please retry.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/videos/preview-token',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    (req: AuthRequest, res) => {
+      const videoUrl = String(req.query.videoUrl || '').trim();
+      if (!videoUrl) {
+        res.status(400).json({ error: 'videoUrl is required.' });
+        return;
+      }
+      if (/^https?:\/\//i.test(videoUrl)) {
+        res.json({ previewUrl: videoUrl });
+        return;
+      }
+      const relPath = videoUrl.replace(/^\/+/, '');
+      const publicVideosDir = path.resolve(process.cwd(), 'public', 'videos');
+      const filePath = path.resolve(process.cwd(), 'public', relPath);
+      if (!filePath.startsWith(publicVideosDir + path.sep) || !fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Video file not found in studio storage.' });
+        return;
+      }
+      const previewToken = signPlaybackToken(
+        {
+          userId: req.userProfile!.id,
+          lessonId: `admin-preview:${videoUrl}`,
+          classId: 'admin-preview',
+        },
+        getSessionSecret(),
+        2 * 60 * 60_000
+      );
+      res.json({
+        previewUrl: `/api/admin/videos/stream-preview?url=${encodeURIComponent(videoUrl)}&token=${encodeURIComponent(previewToken)}`,
+      });
+    }
+  );
+
+  app.get('/api/admin/videos/stream-preview', async (req, res) => {
+    try {
+      const videoUrl = String(req.query.url || '').trim();
+      const token = String(req.query.token || '').trim();
+      const payload = verifyPlaybackToken(
+        token,
+        getSessionSecret(),
+        `admin-preview:${videoUrl}`
+      );
+      if (!payload) {
+        res.status(403).json({ error: 'Invalid or expired admin preview token.' });
+        return;
+      }
+      const relPath = videoUrl.replace(/^\/+/, '');
+      const publicVideosDir = path.resolve(process.cwd(), 'public', 'videos');
+      const filePath = path.resolve(process.cwd(), 'public', relPath);
+      if (!filePath.startsWith(publicVideosDir + path.sep) || !fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Preview video unavailable.' });
+        return;
+      }
+      streamRangeVideoFile(req, res, filePath);
+    } catch (err) {
+      console.error('Admin preview stream error:', err);
+      res.status(500).json({ error: 'Failed to stream video preview.' });
+    }
+  });
+
+  app.post(
+    '/api/admin/thumbnails/upload',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const rawFilename = String(req.headers['x-file-name'] || 'thumbnail.png');
+        const safeBase = path.basename(rawFilename);
+        const rawExt = path.extname(safeBase).toLowerCase();
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+
+        const ext = ['.jpg', '.jpeg', '.png', '.webp'].includes(rawExt)
+          ? rawExt
+          : contentType.includes('png')
+          ? '.png'
+          : contentType.includes('webp')
+          ? '.webp'
+          : '.jpg';
+
+        const thumbDir = path.resolve(process.cwd(), 'public', 'uploads', 'thumbnails');
+        fs.mkdirSync(thumbDir, { recursive: true });
+        const targetName = `${crypto.randomUUID()}${ext}`;
+        const targetPath = path.resolve(thumbDir, targetName);
+        if (!targetPath.startsWith(thumbDir + path.sep)) {
+          res.status(400).json({ error: 'Invalid thumbnail path.' });
+          return;
+        }
+
+        const maxBytes = 8 * 1024 * 1024;
+        let receivedBytes = 0;
+        let aborted = false;
+
+        await new Promise<void>((resolve, reject) => {
+          const outStream = fs.createWriteStream(targetPath);
+          req.on('data', (chunk: Buffer) => {
+            if (aborted) return;
+            receivedBytes += chunk.length;
+            if (receivedBytes > maxBytes) {
+              aborted = true;
+              outStream.destroy();
+              fs.unlink(targetPath, () => {});
+              reject(new Error('PAYLOAD_TOO_LARGE'));
+              return;
+            }
+            outStream.write(chunk);
+          });
+          req.on('end', () => {
+            if (aborted) return;
+            outStream.end(() => resolve());
+          });
+          req.on('error', (err) => {
+            aborted = true;
+            outStream.destroy();
+            fs.unlink(targetPath, () => {});
+            reject(err);
+          });
+        });
+
+        if (receivedBytes === 0) {
+          fs.unlink(targetPath, () => {});
+          res.status(400).json({ error: 'Thumbnail image is empty.' });
+          return;
+        }
+
+        res.status(201).json({
+          thumbnailUrl: `/uploads/thumbnails/${targetName}`,
+          filename: safeBase,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
+          res.status(413).json({ error: 'Thumbnail must be smaller than 8 MB.' });
+          return;
+        }
+        console.error('Thumbnail upload error:', err);
+        res.status(500).json({ error: 'Thumbnail upload failed.' });
+      }
+    }
+  );
+
+  const buildAdminVideoPreviewUrl = (userId: string, rawVideoUrl?: string | null): string | null => {
+    if (!rawVideoUrl) return null;
+    if (/^https?:\/\//i.test(rawVideoUrl)) {
+      return rawVideoUrl;
+    }
+    const pTok = signPlaybackToken(
+      {
+        userId,
+        lessonId: `admin-preview:${rawVideoUrl}`,
+        classId: 'admin-preview',
+      },
+      getSessionSecret(),
+      2 * 60 * 60_000
+    );
+    return `/api/admin/videos/stream-preview?url=${encodeURIComponent(rawVideoUrl)}&token=${encodeURIComponent(pTok)}`;
+  };
+
+  const loadMappedActivitiesForLesson = async (lessonId: string) => {
+    const interactions = await db
+      .select()
+      .from(videoInteractions)
+      .where(eq(videoInteractions.lessonId, lessonId))
+      .orderBy(asc(videoInteractions.timestampSeconds));
+
+    const actIds = interactions.map((i) => i.activityId);
+    const [actRows, optRows] = actIds.length
+      ? await Promise.all([
+          db.select().from(activities).where(inArray(activities.id, actIds)),
+          db
+            .select()
+            .from(activityOptions)
+            .where(inArray(activityOptions.activityId, actIds))
+            .orderBy(asc(activityOptions.sortOrder)),
+        ])
+      : [[], []];
+
+    const actMap = new Map(actRows.map((a) => [a.id, a]));
+    return interactions.map((inter) => {
+      const act = actMap.get(inter.activityId);
+      const opts = optRows.filter((o) => o.activityId === inter.activityId);
+      const cfg = (act?.config ?? {}) as Record<string, unknown>;
+      const rawQuestions = Array.isArray(cfg.questions)
+        ? (cfg.questions as Array<Record<string, unknown>>)
+        : [];
+      const extraQuestions = rawQuestions.slice(1).map((sq, idx) => ({
+        id: String(sq.id || `extra-${idx + 1}`),
+        prompt: String(sq.prompt || ''),
+        activityType: String(sq.activityType || act?.activityType || 'short_answer'),
+        options: Array.isArray(sq.options)
+          ? (sq.options as Array<{ optionKey: string; label: string }>)
+          : [],
+        correctAnswer: sq.correctAnswer ?? '',
+      }));
+
+      return {
+        localId: `loaded-${inter.id}`,
+        activityId: act?.id,
+        interactionId: inter.id,
+        title: act?.title || 'Activity',
+        activityType: act?.activityType || 'mcq',
+        timestampSeconds: inter.timestampSeconds,
+        instructions: act?.instructions || 'Solve the question below.',
+        question: act?.question || '',
+        options: opts.map((o) => ({
+          optionKey: o.optionKey,
+          label: o.label,
+          isCorrect: o.isCorrect,
+        })),
+        config: cfg,
+        correctAnswer: act?.correctAnswer ?? '',
+        explanation: act?.explanation || '',
+        hint: act?.hint || '',
+        points: act?.points ?? 25,
+        maxRetries: act?.maxRetries ?? 2,
+        isRequired: inter.isRequired,
+        resumeMode: inter.resumeMode === 'auto' ? 'auto' : 'explicit_continue',
+        preventForwardSeek: inter.preventForwardSeek,
+        extraQuestions,
+      };
+    });
+  };
+
+  type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+  const syncLessonInteractiveActivities = async (
+    tx: DbTransaction,
+    params: {
+      lessonId: string;
+      videoId: string;
+      subjectId: string;
+      classId: string;
+      isPublished: boolean;
+      createdBy: string;
+      draftActivities: DraftTimelineActivity[];
+    }
+  ) => {
+    await tx.delete(videoInteractions).where(eq(videoInteractions.lessonId, params.lessonId));
+
+    const sortedDrafts = [...params.draftActivities].sort(
+      (a, b) => a.timestampSeconds - b.timestampSeconds
+    );
+    const savedInteractions: (typeof videoInteractions.$inferSelect)[] = [];
+
+    for (let idx = 0; idx < sortedDrafts.length; idx++) {
+      const serialized = serializeActivityForPayload(sortedDrafts[idx]);
+      let savedAct: typeof activities.$inferSelect | undefined;
+
+      if (serialized.activityId) {
+        const [updatedAct] = await tx
+          .update(activities)
+          .set({
+            title: serialized.title,
+            activityType: serialized.activityType,
+            instructions: serialized.instructions,
+            question: serialized.question,
+            config: serialized.config,
+            correctAnswer: serialized.correctAnswer,
+            explanation: serialized.explanation,
+            hint: serialized.hint,
+            difficulty: 'medium',
+            points: serialized.points,
+            maxRetries: serialized.maxRetries,
+            status: params.isPublished ? 'published' : 'draft',
+            subjectId: params.subjectId,
+            classId: params.classId,
+          })
+          .where(eq(activities.id, serialized.activityId))
+          .returning();
+        savedAct = updatedAct;
+        if (savedAct) {
+          await tx.delete(activityOptions).where(eq(activityOptions.activityId, savedAct.id));
+        }
+      }
+
+      if (!savedAct) {
+        const [createdAct] = await tx
+          .insert(activities)
+          .values({
+            title: serialized.title,
+            activityType: serialized.activityType,
+            instructions: serialized.instructions,
+            question: serialized.question,
+            config: serialized.config,
+            correctAnswer: serialized.correctAnswer,
+            explanation: serialized.explanation,
+            hint: serialized.hint,
+            difficulty: 'medium',
+            points: serialized.points,
+            maxRetries: serialized.maxRetries,
+            status: params.isPublished ? 'published' : 'draft',
+            subjectId: params.subjectId,
+            classId: params.classId,
+            createdBy: params.createdBy,
+          })
+          .returning();
+        savedAct = createdAct;
+      }
+
+      if (serialized.options.length > 0) {
+        await tx.insert(activityOptions).values(
+          serialized.options.map((o, optIdx) => ({
+            activityId: savedAct!.id,
+            optionKey: o.optionKey,
+            label: o.label,
+            isCorrect: o.isCorrect,
+            sortOrder: optIdx + 1,
+          }))
+        );
+      }
+
+      const [createdInter] = await tx
+        .insert(videoInteractions)
+        .values({
+          lessonId: params.lessonId,
+          videoId: params.videoId,
+          activityId: savedAct.id,
+          timestampSeconds: serialized.timestampSeconds,
+          isRequired: serialized.isRequired,
+          resumeMode: serialized.resumeMode,
+          preventForwardSeek: serialized.preventForwardSeek,
+          sortOrder: idx + 1,
+        })
+        .returning();
+
+      savedInteractions.push(createdInter);
+    }
+
+    return savedInteractions;
+  };
+
+  const ensureLandingPreviewLesson = async () => {
+    let [course] = await db
+      .select()
+      .from(courses)
+      .where(eq(courses.slug, PUBLIC_SAMPLE_COURSE_SLUG))
+      .limit(1);
+
+    if (!course) {
+      const [allCurr, allCls, allSubj] = await Promise.all([
+        db.select().from(curricula).limit(1),
+        db.select().from(classes).orderBy(asc(classes.gradeNumber)),
+        db.select().from(subjects).limit(1),
+      ]);
+      const fallbackCurr = allCurr[0];
+      const fallbackCls = allCls.find((c) => c.gradeNumber === 6) || allCls[0];
+      const fallbackSubj = allSubj[0];
+      if (!fallbackCurr || !fallbackCls || !fallbackSubj) {
+        return null;
+      }
+      const [createdCourse] = await db
+        .insert(courses)
+        .values({
+          slug: PUBLIC_SAMPLE_COURSE_SLUG,
+          title: 'Interactive Studio Sample · Understanding Fractions',
+          description: 'Public interactive lesson preview showcasing automatic timestamp checkpoints.',
+          curriculumId: fallbackCurr.id,
+          classId: fallbackCls.id,
+          subjectId: fallbackSubj.id,
+          thumbnailUrl: '/src/assets/images/instructor_math_studio_1796469964825.jpg',
+          isPublished: false,
+          isFreeDemo: true,
+          sortOrder: 99,
+        })
+        .returning();
+      course = createdCourse;
+    }
+
+    let [chapter] = await db
+      .select()
+      .from(chapters)
+      .where(eq(chapters.courseId, course.id))
+      .orderBy(asc(chapters.sortOrder))
+      .limit(1);
+
+    if (!chapter) {
+      const [createdCh] = await db
+        .insert(chapters)
+        .values({
+          courseId: course.id,
+          title: 'Sample Preview Chapter',
+          description: 'Public demonstration of interactive checkpoint learning.',
+          isPublished: true,
+          sortOrder: 1,
+        })
+        .returning();
+      chapter = createdCh;
+    }
+
+    let [lesson] = await db
+      .select()
+      .from(lessons)
+      .where(eq(lessons.chapterId, chapter.id))
+      .orderBy(asc(lessons.sortOrder))
+      .limit(1);
+
+    if (!lesson) {
+      const [createdLesson] = await db
+        .insert(lessons)
+        .values({
+          chapterId: chapter.id,
+          title: 'Interactive Preview: Visual Fractions & Equivalents',
+          summary: 'Try interactive timestamp checkpoints right from the homepage.',
+          durationSeconds: 45,
+          isFreePreview: true,
+          isPublished: true,
+          sortOrder: 1,
+        })
+        .returning();
+      lesson = createdLesson;
+    }
+
+    return { course, chapter, lesson };
+  };
+
+  app.get(
+    '/api/admin/landing-preview',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const container = await ensureLandingPreviewLesson();
+        if (!container) {
+          res.status(404).json({ error: 'Landing preview baseline metadata unavailable.' });
+          return;
+        }
+        const [video] = await db
+          .select()
+          .from(videos)
+          .where(eq(videos.lessonId, container.lesson.id))
+          .limit(1);
+
+        const mappedActivities = await loadMappedActivitiesForLesson(container.lesson.id);
+        const previewUrl = buildAdminVideoPreviewUrl(req.userProfile!.id, video?.videoUrl);
+
+        res.json({
+          lesson: container.lesson,
+          classId: container.course.classId,
+          subjectId: container.course.subjectId,
+          chapterId: container.chapter.id,
+          subtopicId: container.lesson.subtopicId || '',
+          video: video ?? null,
+          previewUrl,
+          activities: mappedActivities,
+        });
+      } catch (err) {
+        console.error('Load landing preview error:', err);
+        res.status(500).json({ error: 'Unable to load landing page preview video.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/admin/landing-preview',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const container = await ensureLandingPreviewLesson();
+        if (!container) {
+          res.status(404).json({ error: 'Landing preview baseline metadata unavailable.' });
+          return;
+        }
+
+        const body = (req.body ?? {}) as {
+          title?: string;
+          description?: string;
+          thumbnailUrl?: string;
+          durationSeconds?: number;
+          status?: 'draft' | 'published';
+          videoProvider?: string;
+          videoUrl?: string;
+          videoUploadComplete?: boolean;
+          activities?: DraftTimelineActivity[];
+        };
+
+        const targetStatus: 'draft' | 'published' = body.status === 'published' ? 'published' : 'draft';
+        const draftActivities = Array.isArray(body.activities) ? body.activities : [];
+        const rawVideoUrl = String(body.videoUrl || '').trim();
+        const payloadForValidation: LandingPreviewPayload = {
+          title: String(body.title || ''),
+          description: String(body.description || ''),
+          thumbnailUrl: String(body.thumbnailUrl || ''),
+          durationSeconds: Math.max(0, Math.round(Number(body.durationSeconds || 0))),
+          status: targetStatus,
+          videoProvider: String(body.videoProvider || 'html5_local'),
+          videoUrl: rawVideoUrl,
+          videoUploadComplete: Boolean(body.videoUploadComplete ?? Boolean(rawVideoUrl)),
+          activities: draftActivities,
+        };
+
+        const validation = validateLandingPreviewForSave(payloadForValidation, targetStatus);
+        if (!validation.valid) {
+          res.status(400).json({
+            error: validation.errors[0] || 'Landing preview validation failed.',
+            errors: validation.errors,
+          });
+          return;
+        }
+
+        const rawThumb = payloadForValidation.thumbnailUrl.trim();
+        const safeThumb =
+          rawThumb && (rawThumb.startsWith('/') || /^https?:\/\//i.test(rawThumb)) && !rawThumb.includes('..')
+            ? rawThumb
+            : '/src/assets/images/instructor_math_studio_1796469964825.jpg';
+        const safeDuration = Math.max(1, payloadForValidation.durationSeconds || 45);
+        const isPublished = targetStatus === 'published';
+
+        const result = await db.transaction(async (tx) => {
+          const [savedLesson] = await tx
+            .update(lessons)
+            .set({
+              title: payloadForValidation.title.trim(),
+              summary:
+                payloadForValidation.description.trim() ||
+                'Try automatic interactive checkpoints right from the homepage.',
+              durationSeconds: safeDuration,
+              isFreePreview: true,
+              isPublished,
+            })
+            .where(eq(lessons.id, container.lesson.id))
+            .returning();
+
+          const [existingVideo] = await tx
+            .select()
+            .from(videos)
+            .where(eq(videos.lessonId, savedLesson.id))
+            .limit(1);
+
+          const nextVideoUrl =
+            rawVideoUrl && isValidVideoSourceUrl(rawVideoUrl)
+              ? rawVideoUrl
+              : existingVideo?.videoUrl || '/videos/fractions-lesson.mp4';
+
+          let savedVideo: typeof videos.$inferSelect;
+          if (existingVideo) {
+            const [updatedVid] = await tx
+              .update(videos)
+              .set({
+                title: savedLesson.title,
+                description: savedLesson.summary,
+                provider: payloadForValidation.videoProvider || 'html5_local',
+                videoUrl: nextVideoUrl,
+                thumbnailUrl: safeThumb,
+                durationSeconds: safeDuration,
+                processingStatus: nextVideoUrl ? 'ready' : 'draft',
+                isPublished,
+              })
+              .where(eq(videos.id, existingVideo.id))
+              .returning();
+            savedVideo = updatedVid;
+          } else {
+            const [createdVid] = await tx
+              .insert(videos)
+              .values({
+                lessonId: savedLesson.id,
+                title: savedLesson.title,
+                description: savedLesson.summary,
+                provider: payloadForValidation.videoProvider || 'html5_local',
+                videoUrl: nextVideoUrl,
+                thumbnailUrl: safeThumb,
+                durationSeconds: safeDuration,
+                processingStatus: nextVideoUrl ? 'ready' : 'draft',
+                isPublished,
+              })
+              .returning();
+            savedVideo = createdVid;
+          }
+
+          const savedInteractions = await syncLessonInteractiveActivities(tx, {
+            lessonId: savedLesson.id,
+            videoId: savedVideo.id,
+            subjectId: container.course.subjectId,
+            classId: container.course.classId,
+            isPublished,
+            createdBy: req.userProfile!.id,
+            draftActivities,
+          });
+
+          return { lesson: savedLesson, video: savedVideo, interactions: savedInteractions };
+        });
+
+        await writeAuditLog(
+          req.userProfile!.id,
+          'UPDATE_LANDING_PREVIEW',
+          'lesson',
+          result.lesson.id,
+          { status: targetStatus, activityCount: result.interactions.length }
+        );
+
+        res.json({
+          ...result,
+          previewUrl: buildAdminVideoPreviewUrl(req.userProfile!.id, result.video.videoUrl),
+          activitiesCount: result.interactions.length,
+        });
+      } catch (err) {
+        console.error('Update landing preview error:', err);
+        res.status(500).json({ error: 'Unable to update landing page preview video.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/video-lessons/:lessonId',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    async (req: AuthRequest, res) => {
+      try {
+        const hierarchy = await resolveLessonHierarchy(req.params.lessonId);
+        if (!hierarchy) {
+          res.status(404).json({ error: 'Lesson not found.' });
+          return;
+        }
+        const [video] = await db
+          .select()
+          .from(videos)
+          .where(eq(videos.lessonId, hierarchy.lesson.id))
+          .limit(1);
+
+        const mappedActivities = await loadMappedActivitiesForLesson(hierarchy.lesson.id);
+        const previewUrl = buildAdminVideoPreviewUrl(req.userProfile!.id, video?.videoUrl);
+
+        res.json({
+          lesson: hierarchy.lesson,
+          classId: hierarchy.course.classId,
+          subjectId: hierarchy.course.subjectId,
+          chapterId: hierarchy.chapter.id,
+          subtopicId: hierarchy.lesson.subtopicId || '',
+          video: video ?? null,
+          previewUrl,
+          activities: mappedActivities,
+        });
+      } catch (err) {
+        console.error('Load video lesson bundle error:', err);
+        res.status(500).json({ error: 'Unable to load lesson for editing.' });
+      }
+    }
+  );
+
+  const upsertSinglePageVideoLesson = async (req: AuthRequest, res: express.Response) => {
+    try {
+      const existingLessonId = req.params.lessonId || null;
+      const body = (req.body ?? {}) as {
+        title?: string;
+        description?: string;
+        classId?: string;
+        subjectId?: string;
+        chapterId?: string;
+        subtopicId?: string;
+        thumbnailUrl?: string;
+        durationSeconds?: number;
+        status?: 'draft' | 'published';
+        videoProvider?: string;
+        videoUrl?: string;
+        videoUploadComplete?: boolean;
+        activities?: DraftTimelineActivity[];
+      };
+
+      const targetStatus: 'draft' | 'published' = body.status === 'published' ? 'published' : 'draft';
+      const draftActivities = Array.isArray(body.activities) ? body.activities : [];
+      const payloadForValidation: LessonCreatorPayload = {
+        lessonId: existingLessonId,
+        title: String(body.title || ''),
+        description: String(body.description || ''),
+        classId: String(body.classId || ''),
+        subjectId: String(body.subjectId || ''),
+        chapterId: String(body.chapterId || ''),
+        subtopicId: String(body.subtopicId || ''),
+        thumbnailUrl: String(body.thumbnailUrl || ''),
+        durationSeconds: Math.max(0, Math.round(Number(body.durationSeconds || 0))),
+        status: targetStatus,
+        videoProvider: String(body.videoProvider || 'html5_local'),
+        videoUrl: String(body.videoUrl || ''),
+        videoUploadComplete: Boolean(body.videoUploadComplete ?? Boolean(body.videoUrl)),
+        activities: draftActivities,
+      };
+
+      const validation = validateLessonForSave(payloadForValidation, targetStatus);
+      if (!validation.valid) {
+        res.status(400).json({
+          error: validation.errors[0] || 'Lesson validation failed.',
+          errors: validation.errors,
+        });
+        return;
+      }
+
+      const [chapterRow] = await db
+        .select()
+        .from(chapters)
+        .where(eq(chapters.id, payloadForValidation.chapterId))
+        .limit(1);
+      if (!chapterRow) {
+        res.status(404).json({ error: 'Selected chapter does not exist.' });
+        return;
+      }
+
+      const [courseRow] = await db
+        .select()
+        .from(courses)
+        .where(eq(courses.id, chapterRow.courseId))
+        .limit(1);
+      if (!courseRow || courseRow.classId !== payloadForValidation.classId) {
+        res.status(400).json({ error: 'Selected chapter does not belong to the chosen class.' });
+        return;
+      }
+
+      if (payloadForValidation.subtopicId) {
+        const [subRow] = await db
+          .select()
+          .from(subtopics)
+          .where(
+            and(
+              eq(subtopics.id, payloadForValidation.subtopicId),
+              eq(subtopics.chapterId, chapterRow.id)
+            )
+          )
+          .limit(1);
+        if (!subRow) {
+          res.status(400).json({ error: 'Selected subtopic does not belong to the chosen chapter.' });
+          return;
+        }
+      }
+
+      const safeThumb =
+        payloadForValidation.thumbnailUrl.trim() ||
+        '/src/assets/images/instructor_math_studio_1796469964825.jpg';
+      const safeDuration = Math.max(1, payloadForValidation.durationSeconds || 45);
+      const isPublished = targetStatus === 'published';
+
+      const result = await db.transaction(async (tx) => {
+        let savedLesson: typeof lessons.$inferSelect;
+        if (existingLessonId) {
+          const [updated] = await tx
+            .update(lessons)
+            .set({
+              chapterId: chapterRow.id,
+              subtopicId: payloadForValidation.subtopicId || null,
+              title: payloadForValidation.title.trim(),
+              summary:
+                payloadForValidation.description.trim() || 'Interactive mathematics video lesson.',
+              durationSeconds: safeDuration,
+              isPublished,
+            })
+            .where(eq(lessons.id, existingLessonId))
+            .returning();
+          if (!updated) {
+            throw new Error('LESSON_NOT_FOUND');
+          }
+          savedLesson = updated;
+        } else {
+          const existingChapterLessons = await tx
+            .select()
+            .from(lessons)
+            .where(eq(lessons.chapterId, chapterRow.id));
+          const [created] = await tx
+            .insert(lessons)
+            .values({
+              chapterId: chapterRow.id,
+              subtopicId: payloadForValidation.subtopicId || null,
+              title: payloadForValidation.title.trim(),
+              summary:
+                payloadForValidation.description.trim() || 'Interactive mathematics video lesson.',
+              durationSeconds: safeDuration,
+              isFreePreview: false,
+              isPublished,
+              sortOrder: existingChapterLessons.length + 1,
+            })
+            .returning();
+          savedLesson = created;
+        }
+
+        const [existingVideo] = await tx
+          .select()
+          .from(videos)
+          .where(eq(videos.lessonId, savedLesson.id))
+          .limit(1);
+
+        let savedVideo: typeof videos.$inferSelect;
+        if (existingVideo) {
+          const [updatedVid] = await tx
+            .update(videos)
+            .set({
+              title: savedLesson.title,
+              description: savedLesson.summary,
+              provider: payloadForValidation.videoProvider || 'html5_local',
+              videoUrl: payloadForValidation.videoUrl || existingVideo.videoUrl,
+              thumbnailUrl: safeThumb,
+              durationSeconds: safeDuration,
+              processingStatus: payloadForValidation.videoUrl ? 'ready' : 'draft',
+              isPublished,
+            })
+            .where(eq(videos.id, existingVideo.id))
+            .returning();
+          savedVideo = updatedVid;
+        } else {
+          const [createdVid] = await tx
+            .insert(videos)
+            .values({
+              lessonId: savedLesson.id,
+              title: savedLesson.title,
+              description: savedLesson.summary,
+              provider: payloadForValidation.videoProvider || 'html5_local',
+              videoUrl: payloadForValidation.videoUrl || '',
+              thumbnailUrl: safeThumb,
+              durationSeconds: safeDuration,
+              processingStatus: payloadForValidation.videoUrl ? 'ready' : 'draft',
+              isPublished,
+            })
+            .returning();
+          savedVideo = createdVid;
+        }
+
+        const savedInteractions = await syncLessonInteractiveActivities(tx, {
+          lessonId: savedLesson.id,
+          videoId: savedVideo.id,
+          subjectId: payloadForValidation.subjectId || courseRow.subjectId,
+          classId: payloadForValidation.classId,
+          isPublished,
+          createdBy: req.userProfile!.id,
+          draftActivities,
+        });
+
+        return { lesson: savedLesson, video: savedVideo, interactions: savedInteractions };
+      });
+
+      await writeAuditLog(
+        req.userProfile!.id,
+        existingLessonId ? 'UPDATE_VIDEO_LESSON' : 'CREATE_VIDEO_LESSON',
+        'lesson',
+        result.lesson.id,
+        { status: targetStatus, activityCount: result.interactions.length }
+      );
+
+      res.status(existingLessonId ? 200 : 201).json({
+        ...result,
+        activitiesCount: result.interactions.length,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'LESSON_NOT_FOUND') {
+        res.status(404).json({ error: 'Lesson not found.' });
+        return;
+      }
+      console.error('Save single-page video lesson error:', err);
+      res.status(500).json({ error: 'Unable to save video lesson.' });
+    }
+  };
+
+  app.post(
+    '/api/admin/video-lessons',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    upsertSinglePageVideoLesson
+  );
+
+  app.put(
+    '/api/admin/video-lessons/:lessonId',
+    requireAuth,
+    requireRole(['super_admin', 'teacher']),
+    upsertSinglePageVideoLesson
+  );
+
+  app.delete(
+    '/api/admin/video-lessons/:lessonId',
+    requireAuth,
+    requireRole(['super_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        await db.delete(lessons).where(eq(lessons.id, req.params.lessonId));
+        await writeAuditLog(req.userProfile!.id, 'DELETE_LESSON', 'lesson', req.params.lessonId);
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Delete lesson error:', err);
+        res.status(500).json({ error: 'Failed to delete lesson.' });
+      }
+    }
+  );
 
   app.post('/api/admin/activities', requireAuth, requireRole(['super_admin', 'teacher']), async (req: AuthRequest, res) => {
     try {
@@ -3501,6 +5535,498 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
         };
       }),
     });
+  });
+
+  // UNIFIED USERS & ROLES DIRECTORY (Real DB Aggregated)
+  app.get('/api/admin/users-directory', requireAuth, requireRole(['super_admin', 'teacher', 'admin']), async (_req, res) => {
+    try {
+      await syncExpiredSubscriptions();
+      const [allUsers, allXp, allSubs, allClasses, allCurricula, allPlans, allRoles, allAdminCats, allAssignments, allCourses, allPayments, recentLogs] = await Promise.all([
+        db.select().from(profiles).orderBy(desc(profiles.createdAt)),
+        db.select().from(studentXp),
+        db.select().from(subscriptions).orderBy(desc(subscriptions.expiresAt)),
+        db.select().from(classes).orderBy(asc(classes.gradeNumber)),
+        db.select().from(curricula),
+        db.select().from(plans),
+        db.select().from(roles),
+        db.select().from(adminCategories),
+        db.select().from(teacherAssignments),
+        db.select().from(courses),
+        db.select().from(payments).orderBy(desc(payments.createdAt)).limit(100),
+        db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
+      ]);
+
+      const xpMap = new Map(allXp.map((x) => [x.studentId, x]));
+      const classMap = new Map(allClasses.map((c) => [c.id, c]));
+      const currMap = new Map(allCurricula.map((c) => [c.id, c]));
+      const courseMap = new Map(allCourses.map((c) => [c.id, c]));
+
+      const enrichedAssignments = allAssignments.map((a) => {
+        const crs = courseMap.get(a.courseId);
+        const cls = a.classId ? classMap.get(a.classId) : (crs ? classMap.get(crs.classId) : null);
+        return {
+          ...a,
+          courseTitle: crs?.title || 'Assigned Course',
+          className: cls?.name || null,
+        };
+      });
+
+      const enrichedUsers = allUsers.map((u) => {
+        const userSubs = allSubs
+          .filter((s) => s.studentId === u.id)
+          .map((s) => ({
+            ...s,
+            status: normalizeSubscriptionStatus(s.status),
+            className: s.classId ? classMap.get(s.classId)?.name : null,
+          }));
+        const curr = u.curriculumId ? currMap.get(u.curriculumId) : null;
+        const cls = u.selectedClassId ? classMap.get(u.selectedClassId) : null;
+
+        return {
+          ...sanitizeProfile(u),
+          curriculumName: curr?.name || null,
+          curriculumCode: curr?.code || null,
+          className: cls?.name || (u.classNumber ? `Class ${u.classNumber}` : null),
+          xp: xpMap.get(u.id) || null,
+          subscription: userSubs[0] || null,
+          subscriptions: userSubs,
+        };
+      });
+
+      const userLookup = new Map(allUsers.map((u) => [u.id, u]));
+      const summary = calculateCategoryCounts(allUsers);
+
+      res.json({
+        users: enrichedUsers,
+        curricula: allCurricula,
+        classes: allClasses,
+        courses: allCourses.map((c) => ({
+          id: c.id,
+          title: c.title,
+          classId: c.classId,
+          curriculumId: c.curriculumId,
+          className: classMap.get(c.classId)?.name || null,
+          curriculumName: currMap.get(c.curriculumId)?.name || null,
+        })),
+        plans: allPlans,
+        subscriptions: allSubs.map((s) => ({
+          ...s,
+          status: normalizeSubscriptionStatus(s.status),
+          className: s.classId ? classMap.get(s.classId)?.name : null,
+        })),
+        roles: allRoles,
+        adminCategories: allAdminCats,
+        teacherAssignments: enrichedAssignments,
+        payments: allPayments,
+        recentLogs: recentLogs.map((log) => ({
+          ...log,
+          actorName: log.actorId ? userLookup.get(log.actorId)?.fullName || 'System' : 'System',
+          actorEmail: log.actorId ? userLookup.get(log.actorId)?.email || null : null,
+        })),
+        summary,
+      });
+    } catch (err) {
+      console.error('Users directory error:', err);
+      res.status(500).json({ error: 'Failed to load users directory.' });
+    }
+  });
+
+  // POST /api/admin/users/students (Create Student)
+  app.post('/api/admin/users/students', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, curriculumId, classId, phone, parentContact, isActive } = req.body ?? {};
+      if (!fullName || String(fullName).trim().length < 2) {
+        res.status(400).json({ error: 'Student full name must be at least 2 characters.' });
+        return;
+      }
+      if (!email || !String(email).includes('@')) {
+        res.status(400).json({ error: 'Valid email is required.' });
+        return;
+      }
+      if (!curriculumId) {
+        res.status(400).json({ error: 'Curriculum is required.' });
+        return;
+      }
+      if (!classId) {
+        res.status(400).json({ error: 'Assigned class is required.' });
+        return;
+      }
+
+      const existing = await db.select().from(profiles).where(eq(profiles.email, String(email).trim().toLowerCase())).limit(1);
+      if (existing.length > 0) {
+        res.status(409).json({ error: 'A user with this email address already exists.' });
+        return;
+      }
+
+      const [cls] = await db.select().from(classes).where(eq(classes.id, String(classId))).limit(1);
+      const [roleRow] = await db.select().from(roles).where(eq(roles.name, 'student')).limit(1);
+
+      const generatedUid = 'student_' + crypto.randomUUID();
+      const [newStudent] = await db
+        .insert(profiles)
+        .values({
+          uid: generatedUid,
+          fullName: String(fullName).trim(),
+          email: String(email).trim().toLowerCase(),
+          roleName: 'student',
+          roleId: roleRow?.id ?? null,
+          curriculumId: String(curriculumId),
+          selectedClassId: cls ? cls.id : null,
+          classNumber: cls ? cls.gradeNumber : 6,
+          phone: phone ? String(phone).trim() : null,
+          parentContact: parentContact ? String(parentContact).trim() : null,
+          isActive: isActive !== undefined ? Boolean(isActive) : true,
+        })
+        .returning();
+
+      // Seed starter studentXp
+      await db
+        .insert(studentXp)
+        .values({
+          studentId: newStudent.id,
+          totalXp: 0,
+          currentLevel: 1,
+          streakDays: 1,
+        })
+        .onConflictDoNothing();
+
+      await writeAuditLog(req.userProfile!.id, 'CREATE_STUDENT', 'profile', newStudent.id, {
+        email: newStudent.email,
+        curriculumId,
+        classId,
+      });
+
+      res.status(201).json({ student: sanitizeProfile(newStudent) });
+    } catch (err) {
+      console.error('Create student error:', err);
+      res.status(500).json({ error: 'Failed to create student.' });
+    }
+  });
+
+  // PATCH /api/admin/users/:id/student (Edit Student)
+  app.patch('/api/admin/users/:id/student', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, phone, parentContact, curriculumId, classId, isActive } = req.body ?? {};
+      const updates: Partial<typeof profiles.$inferInsert> = { updatedAt: new Date() };
+
+      if (fullName !== undefined) updates.fullName = String(fullName).trim();
+      if (email !== undefined) {
+        const cleanEmail = String(email).trim().toLowerCase();
+        const existing = await db
+          .select()
+          .from(profiles)
+          .where(and(eq(profiles.email, cleanEmail), ne(profiles.id, req.params.id)))
+          .limit(1);
+        if (existing.length > 0) {
+          res.status(409).json({ error: 'Another user already has this email address.' });
+          return;
+        }
+        updates.email = cleanEmail;
+      }
+      if (phone !== undefined) updates.phone = phone ? String(phone).trim() : null;
+      if (parentContact !== undefined) updates.parentContact = parentContact ? String(parentContact).trim() : null;
+      if (curriculumId !== undefined) updates.curriculumId = curriculumId || null;
+      if (classId !== undefined) {
+        const [cls] = await db.select().from(classes).where(eq(classes.id, String(classId))).limit(1);
+        if (cls) {
+          updates.selectedClassId = cls.id;
+          updates.classNumber = cls.gradeNumber;
+        }
+      }
+      if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
+      const [updated] = await db
+        .update(profiles)
+        .set(updates)
+        .where(eq(profiles.id, req.params.id))
+        .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Student not found.' });
+        return;
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'EDIT_STUDENT', 'profile', req.params.id, updates);
+      res.json({ student: sanitizeProfile(updated) });
+    } catch (err) {
+      console.error('Edit student error:', err);
+      res.status(500).json({ error: 'Failed to update student.' });
+    }
+  });
+
+  // DELETE /api/admin/users/:id (Safe Student / User Deletion Check)
+  app.delete('/api/admin/users/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const targetId = req.params.id;
+      if (targetId === req.userProfile!.id) {
+        res.status(400).json({ error: 'Cannot delete your own super admin account.' });
+        return;
+      }
+
+      // Check if user has payments
+      const userPayments = await db.select().from(payments).where(eq(payments.studentId, targetId));
+      if (userPayments.length > 0) {
+        res.status(400).json({
+          error: 'Cannot delete student with payment transactions. Deactivate the student account instead to preserve financial records.',
+        });
+        return;
+      }
+
+      // Check if user has active paid subscriptions
+      const userSubs = await db.select().from(subscriptions).where(eq(subscriptions.studentId, targetId));
+      const hasActivePaid = userSubs.some((s) => s.status === 'ACTIVE' && !s.isComplimentary);
+      if (hasActivePaid) {
+        res.status(400).json({
+          error: 'Cannot delete student with an active paid subscription. Revoke or cancel the subscription first.',
+        });
+        return;
+      }
+
+      // Safe deletion: remove auxiliary records
+      await db.delete(studentAnswers).where(eq(studentAnswers.studentId, targetId)).catch(() => {});
+      await db.delete(lessonProgress).where(eq(lessonProgress.studentId, targetId)).catch(() => {});
+      await db.delete(studentAchievements).where(eq(studentAchievements.studentId, targetId)).catch(() => {});
+      await db.delete(studentXp).where(eq(studentXp.studentId, targetId)).catch(() => {});
+      await db.delete(subscriptions).where(eq(subscriptions.studentId, targetId)).catch(() => {});
+      await db.delete(teacherAssignments).where(eq(teacherAssignments.teacherId, targetId)).catch(() => {});
+
+      const [deleted] = await db.delete(profiles).where(eq(profiles.id, targetId)).returning();
+      if (!deleted) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'DELETE_USER', 'profile', targetId, {
+        email: deleted.email,
+        fullName: deleted.fullName,
+      });
+
+      res.json({ success: true, message: `Account for ${deleted.fullName} was deleted.` });
+    } catch (err) {
+      console.error('Delete user error:', err);
+      res.status(500).json({ error: 'Failed to delete user.' });
+    }
+  });
+
+  // POST /api/admin/users/faculty (Create Faculty)
+  app.post('/api/admin/users/faculty', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, phone, assignedCourseIds, isActive } = req.body ?? {};
+      if (!fullName || String(fullName).trim().length < 2) {
+        res.status(400).json({ error: 'Faculty name is required.' });
+        return;
+      }
+      if (!email || !String(email).includes('@')) {
+        res.status(400).json({ error: 'Valid email is required.' });
+        return;
+      }
+
+      const existing = await db.select().from(profiles).where(eq(profiles.email, String(email).trim().toLowerCase())).limit(1);
+      if (existing.length > 0) {
+        res.status(409).json({ error: 'A user with this email already exists.' });
+        return;
+      }
+
+      const [roleRow] = await db.select().from(roles).where(eq(roles.name, 'teacher')).limit(1);
+      const [newTeacher] = await db
+        .insert(profiles)
+        .values({
+          uid: 'teacher_' + crypto.randomUUID(),
+          fullName: String(fullName).trim(),
+          email: String(email).trim().toLowerCase(),
+          roleName: 'teacher',
+          roleId: roleRow?.id ?? null,
+          phone: phone ? String(phone).trim() : null,
+          isActive: isActive !== undefined ? Boolean(isActive) : true,
+        })
+        .returning();
+
+      // Add course assignments if any
+      if (Array.isArray(assignedCourseIds) && assignedCourseIds.length > 0) {
+        const coursesList = await db.select().from(courses).where(inArray(courses.id, assignedCourseIds));
+        for (const crs of coursesList) {
+          await db
+            .insert(teacherAssignments)
+            .values({
+              teacherId: newTeacher.id,
+              courseId: crs.id,
+              classId: crs.classId,
+            })
+            .onConflictDoNothing();
+        }
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'CREATE_FACULTY', 'profile', newTeacher.id, {
+        email: newTeacher.email,
+        assignedCourseIds,
+      });
+
+      res.status(201).json({ faculty: sanitizeProfile(newTeacher) });
+    } catch (err) {
+      console.error('Create faculty error:', err);
+      res.status(500).json({ error: 'Failed to create faculty member.' });
+    }
+  });
+
+  // PATCH /api/admin/users/faculty/:id (Edit Faculty & Assignments)
+  app.patch('/api/admin/users/faculty/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, phone, isActive, assignedCourseIds } = req.body ?? {};
+      const updates: Partial<typeof profiles.$inferInsert> = { updatedAt: new Date() };
+
+      if (fullName !== undefined) updates.fullName = String(fullName).trim();
+      if (email !== undefined) {
+        const cleanEmail = String(email).trim().toLowerCase();
+        const existing = await db
+          .select()
+          .from(profiles)
+          .where(and(eq(profiles.email, cleanEmail), ne(profiles.id, req.params.id)))
+          .limit(1);
+        if (existing.length > 0) {
+          res.status(409).json({ error: 'Another user already has this email address.' });
+          return;
+        }
+        updates.email = cleanEmail;
+      }
+      if (phone !== undefined) updates.phone = phone ? String(phone).trim() : null;
+      if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
+      const [updated] = await db
+        .update(profiles)
+        .set(updates)
+        .where(eq(profiles.id, req.params.id))
+        .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Faculty member not found.' });
+        return;
+      }
+
+      // If assignedCourseIds is provided, update assignments
+      if (Array.isArray(assignedCourseIds)) {
+        await db.delete(teacherAssignments).where(eq(teacherAssignments.teacherId, req.params.id));
+        if (assignedCourseIds.length > 0) {
+          const coursesList = await db.select().from(courses).where(inArray(courses.id, assignedCourseIds));
+          for (const crs of coursesList) {
+            await db
+              .insert(teacherAssignments)
+              .values({
+                teacherId: req.params.id,
+                courseId: crs.id,
+                classId: crs.classId,
+              })
+              .onConflictDoNothing();
+          }
+        }
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'EDIT_FACULTY', 'profile', req.params.id, {
+        updates,
+        assignedCourseIds,
+      });
+
+      res.json({ faculty: sanitizeProfile(updated) });
+    } catch (err) {
+      console.error('Edit faculty error:', err);
+      res.status(500).json({ error: 'Failed to update faculty member.' });
+    }
+  });
+
+  // POST /api/admin/users/admins (Create Admin)
+  app.post('/api/admin/users/admins', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, roleName, adminCategoryId, phone, isActive } = req.body ?? {};
+      if (!fullName || String(fullName).trim().length < 2) {
+        res.status(400).json({ error: 'Admin full name is required.' });
+        return;
+      }
+      if (!email || !String(email).includes('@')) {
+        res.status(400).json({ error: 'Valid email is required.' });
+        return;
+      }
+
+      const role = roleName === 'super_admin' ? 'super_admin' : 'admin';
+      const [roleRow] = await db.select().from(roles).where(eq(roles.name, role)).limit(1);
+
+      const existing = await db.select().from(profiles).where(eq(profiles.email, String(email).trim().toLowerCase())).limit(1);
+      if (existing.length > 0) {
+        res.status(409).json({ error: 'A user with this email already exists.' });
+        return;
+      }
+
+      const [newAdmin] = await db
+        .insert(profiles)
+        .values({
+          uid: 'admin_' + crypto.randomUUID(),
+          fullName: String(fullName).trim(),
+          email: String(email).trim().toLowerCase(),
+          roleName: role,
+          roleId: roleRow?.id ?? null,
+          adminCategoryId: adminCategoryId || null,
+          phone: phone ? String(phone).trim() : null,
+          isActive: isActive !== undefined ? Boolean(isActive) : true,
+        })
+        .returning();
+
+      await writeAuditLog(req.userProfile!.id, 'CREATE_ADMIN', 'profile', newAdmin.id, {
+        email: newAdmin.email,
+        roleName: role,
+        adminCategoryId,
+      });
+
+      res.status(201).json({ admin: sanitizeProfile(newAdmin) });
+    } catch (err) {
+      console.error('Create admin error:', err);
+      res.status(500).json({ error: 'Failed to create admin.' });
+    }
+  });
+
+  // PATCH /api/admin/users/admins/:id (Edit Admin & Roles/Permissions)
+  app.patch('/api/admin/users/admins/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const { fullName, email, roleName, adminCategoryId, phone, isActive } = req.body ?? {};
+      const updates: Partial<typeof profiles.$inferInsert> = { updatedAt: new Date() };
+
+      if (fullName !== undefined) updates.fullName = String(fullName).trim();
+      if (email !== undefined) {
+        const cleanEmail = String(email).trim().toLowerCase();
+        const existing = await db
+          .select()
+          .from(profiles)
+          .where(and(eq(profiles.email, cleanEmail), ne(profiles.id, req.params.id)))
+          .limit(1);
+        if (existing.length > 0) {
+          res.status(409).json({ error: 'Another user already has this email address.' });
+          return;
+        }
+        updates.email = cleanEmail;
+      }
+      if (roleName !== undefined && ['admin', 'super_admin'].includes(roleName)) {
+        updates.roleName = roleName;
+        const [roleRow] = await db.select().from(roles).where(eq(roles.name, roleName)).limit(1);
+        if (roleRow) updates.roleId = roleRow.id;
+      }
+      if (adminCategoryId !== undefined) updates.adminCategoryId = adminCategoryId || null;
+      if (phone !== undefined) updates.phone = phone ? String(phone).trim() : null;
+      if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
+      const [updated] = await db
+        .update(profiles)
+        .set(updates)
+        .where(eq(profiles.id, req.params.id))
+        .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Admin user not found.' });
+        return;
+      }
+
+      await writeAuditLog(req.userProfile!.id, 'EDIT_ADMIN', 'profile', req.params.id, updates);
+      res.json({ admin: sanitizeProfile(updated) });
+    } catch (err) {
+      console.error('Edit admin error:', err);
+      res.status(500).json({ error: 'Failed to update admin user.' });
+    }
   });
 
   app.patch('/api/admin/users/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
@@ -3944,6 +6470,253 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
     }
   });
 
+  // Manual / Custom Subscription CRUD
+  app.post('/api/admin/subscriptions/custom', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const {
+        studentId,
+        classId,
+        planId,
+        durationDays,
+        startsAt,
+        expiresAt: customExpiresAt,
+        isComplimentary,
+        status,
+        notes,
+        paymentStatus,
+        paymentReference,
+      } = req.body ?? {};
+
+      if (!studentId || !classId || !planId) {
+        res.status(400).json({ error: 'Student, class, and plan are required.' });
+        return;
+      }
+
+      const [student] = await db.select().from(profiles).where(eq(profiles.id, String(studentId))).limit(1);
+      const [cls] = await db.select().from(classes).where(eq(classes.id, String(classId))).limit(1);
+      const [plan] = await db.select().from(plans).where(eq(plans.id, String(planId))).limit(1);
+
+      if (!student || !cls || !plan) {
+        res.status(404).json({ error: 'Student, class, or plan not found.' });
+        return;
+      }
+
+      const now = new Date();
+      const startDate = startsAt ? new Date(startsAt) : now;
+      const days = Number(durationDays) || plan.durationDays || 30;
+      const expiryDate = customExpiresAt
+        ? new Date(customExpiresAt)
+        : new Date(startDate.getTime() + days * 86400_000);
+
+      const subStatus = status ? String(status).toUpperCase() : 'ACTIVE';
+      const isComp = Boolean(isComplimentary);
+
+      let createdPaymentId: string | null = null;
+      if (paymentStatus === 'PAID' && !isComp) {
+        const [payRow] = await db
+          .insert(payments)
+          .values({
+            studentId: student.id,
+            planId: plan.id,
+            classId: cls.id,
+            amountInr: plan.priceInr || 2499,
+            currency: 'INR',
+            status: 'PAID',
+            razorpayPaymentId: paymentReference ? String(paymentReference).trim() : `admin_pay_${Date.now()}`,
+            receiptNumber: `REC-${Date.now().toString(36).toUpperCase()}`,
+            verifiedAt: now,
+          })
+          .returning();
+        createdPaymentId = payRow.id;
+      }
+
+      const [subRow] = await db
+        .insert(subscriptions)
+        .values({
+          studentId: student.id,
+          classId: cls.id,
+          planId: plan.id,
+          status: subStatus,
+          billingInterval: isComp ? 'complimentary' : plan.billingInterval || 'monthly',
+          isTrial: false,
+          isComplimentary: isComp,
+          paymentId: createdPaymentId,
+          notes: notes ? String(notes).trim() : (isComp ? 'Admin complimentary grant' : 'Admin assigned subscription'),
+          startsAt: startDate,
+          expiresAt: expiryDate,
+          autoRenew: false,
+        })
+        .returning();
+
+      if (createdPaymentId) {
+        await db.update(payments).set({ subscriptionId: subRow.id }).where(eq(payments.id, createdPaymentId));
+      }
+
+      await recordSubscriptionEvent({
+        subscriptionId: subRow.id,
+        eventType: 'ADMIN_CUSTOM_SUBSCRIPTION_CREATED',
+        performedBy: req.userProfile!.id,
+        eventData: {
+          classId: cls.id,
+          className: cls.name,
+          planName: plan.name,
+          durationDays: days,
+          isComplimentary: isComp,
+          paymentReference,
+        },
+      });
+
+      await createUserNotification({
+        targetProfileId: student.id,
+        targetRole: 'student',
+        targetClassNumber: cls.gradeNumber,
+        title: `${cls.name} Subscription Active`,
+        body: `Your subscription to ${cls.name} Mathematics has been configured until ${expiryDate.toLocaleDateString('en-IN')}.`,
+        createdBy: req.userProfile!.id,
+      });
+
+      res.status(201).json({ subscription: subRow });
+    } catch (err) {
+      console.error('Create custom subscription error:', err);
+      res.status(500).json({ error: 'Failed to create subscription.' });
+    }
+  });
+
+  // POST /api/admin/subscriptions/:id/renew
+  app.post('/api/admin/subscriptions/:id/renew', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.id, req.params.id)).limit(1);
+      if (!sub) {
+        res.status(404).json({ error: 'Subscription not found.' });
+        return;
+      }
+      const [plan] = await db.select().from(plans).where(eq(plans.id, sub.planId)).limit(1);
+      const days = Number(req.body?.days) || plan?.durationDays || 30;
+      const baseMs = Math.max(Date.now(), new Date(sub.expiresAt).getTime());
+      const nextExpiry = new Date(baseMs + days * 86400_000);
+
+      const [updated] = await db
+        .update(subscriptions)
+        .set({
+          status: 'ACTIVE',
+          expiresAt: nextExpiry,
+          updatedAt: new Date(),
+        })
+        .where(eq(subscriptions.id, sub.id))
+        .returning();
+
+      await recordSubscriptionEvent({
+        subscriptionId: sub.id,
+        eventType: 'ADMIN_RENEWED_SUBSCRIPTION',
+        performedBy: req.userProfile!.id,
+        eventData: { addedDays: days, nextExpiry: nextExpiry.toISOString() },
+      });
+
+      res.json({ subscription: updated });
+    } catch (err) {
+      console.error('Renew subscription error:', err);
+      res.status(500).json({ error: 'Failed to renew subscription.' });
+    }
+  });
+
+  // PATCH /api/admin/subscriptions/:id (Edit/Correct Subscription)
+  app.patch('/api/admin/subscriptions/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.id, req.params.id)).limit(1);
+      if (!sub) {
+        res.status(404).json({ error: 'Subscription not found.' });
+        return;
+      }
+
+      const { planId, classId, status, startsAt, expiresAt, isComplimentary, notes } = req.body ?? {};
+      const updates: Partial<typeof subscriptions.$inferInsert> = { updatedAt: new Date() };
+
+      if (planId) updates.planId = String(planId);
+      if (classId) updates.classId = String(classId);
+      if (status) updates.status = String(status).toUpperCase();
+      if (startsAt) updates.startsAt = new Date(startsAt);
+      if (expiresAt) updates.expiresAt = new Date(expiresAt);
+      if (isComplimentary !== undefined) updates.isComplimentary = Boolean(isComplimentary);
+      if (notes !== undefined) updates.notes = notes ? String(notes).trim() : null;
+
+      const [updated] = await db
+        .update(subscriptions)
+        .set(updates)
+        .where(eq(subscriptions.id, sub.id))
+        .returning();
+
+      await recordSubscriptionEvent({
+        subscriptionId: sub.id,
+        eventType: 'ADMIN_UPDATED_SUBSCRIPTION',
+        performedBy: req.userProfile!.id,
+        eventData: {
+          planId: updated.planId,
+          classId: updated.classId,
+          status: updated.status,
+          expiresAt: updated.expiresAt.toISOString(),
+          notes: updated.notes,
+        },
+      });
+
+      res.json({ subscription: updated });
+    } catch (err) {
+      console.error('Update subscription error:', err);
+      res.status(500).json({ error: 'Failed to update subscription.' });
+    }
+  });
+
+  // DELETE /api/admin/subscriptions/:id (Revoke/Cancel Subscription safely)
+  app.delete('/api/admin/subscriptions/:id', requireAuth, requireRole(['super_admin']), async (req: AuthRequest, res) => {
+    try {
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.id, req.params.id)).limit(1);
+      if (!sub) {
+        res.status(404).json({ error: 'Subscription not found.' });
+        return;
+      }
+
+      const [updated] = await db
+        .update(subscriptions)
+        .set({
+          status: 'CANCELLED',
+          notes: req.body?.reason ? `Revoked: ${req.body.reason}` : 'Revoked by administrator',
+          updatedAt: new Date(),
+        })
+        .where(eq(subscriptions.id, sub.id))
+        .returning();
+
+      await recordSubscriptionEvent({
+        subscriptionId: sub.id,
+        eventType: 'ADMIN_REVOKED_SUBSCRIPTION',
+        performedBy: req.userProfile!.id,
+        eventData: { reason: req.body?.reason || 'Revoked by Super Admin' },
+      });
+
+      await createUserNotification({
+        targetProfileId: sub.studentId,
+        targetRole: 'student',
+        title: 'Subscription Revoked',
+        body: 'Your class subscription has been revoked by an administrator.',
+        createdBy: req.userProfile!.id,
+      });
+
+      res.json({ subscription: updated, message: 'Subscription revoked successfully.' });
+    } catch (err) {
+      console.error('Revoke subscription error:', err);
+      res.status(500).json({ error: 'Failed to revoke subscription.' });
+    }
+  });
+
+  // POST /api/admin/subscriptions/sync (Manual sync expired subscriptions)
+  app.post('/api/admin/subscriptions/sync', requireAuth, requireRole(['super_admin']), async (_req, res) => {
+    try {
+      const syncedCount = await syncExpiredSubscriptions();
+      res.json({ success: true, expiredCount: syncedCount });
+    } catch (err) {
+      console.error('Sync subscriptions error:', err);
+      res.status(500).json({ error: 'Failed to sync subscriptions.' });
+    }
+  });
+
   app.get('/api/admin/notifications', requireAuth, requireRole(['super_admin']), async (_req, res) => {
     const rows = await db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(40);
     res.json({ notifications: rows });
@@ -4057,8 +6830,23 @@ export async function createApp(options: { attachFrontend?: boolean } = {}) {
   if (attachFrontend) {
     if (!IS_PROD) {
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'spa',
+      });
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed) return next();
+          const patched = transformed.code
+            .replace('await wsTransport.connect(handlers);', 'return;')
+            .replace('await wsTransport.disconnect();', 'return;')
+            .replace('wsTransport.send(data);', 'return Promise.resolve();');
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(200).send(patched);
+        } catch (err) {
+          next(err);
+        }
       });
       app.use(vite.middlewares);
     } else {

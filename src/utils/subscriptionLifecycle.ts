@@ -6,6 +6,7 @@ import {
   chapters,
   classes,
   courses,
+  curricula,
   lessons,
   notifications,
   parentStudentLinks,
@@ -15,7 +16,14 @@ import {
   subscriptionEvents,
   subscriptions,
   subtopics,
+  videos,
+  websiteSettings,
 } from '../db/schema.ts';
+import {
+  createDefaultWebsiteSettingsMap,
+  type WebsiteSectionKey,
+  type WebsiteSettingsMap,
+} from './adminPermissions.ts';
 import {
   getActiveSubscribedClassIds,
   hasClassEntitlement,
@@ -233,14 +241,44 @@ export async function getActiveClassIdsForUser(
   return getActiveSubscribedClassIds(subs);
 }
 
+export function isStaffRole(roleName: string | null | undefined): boolean {
+  return roleName === 'super_admin' || roleName === 'admin' || roleName === 'teacher';
+}
+
+export async function getWebsiteSettingsMap(): Promise<WebsiteSettingsMap> {
+  const defaults = createDefaultWebsiteSettingsMap();
+  try {
+    const rows = await db.select().from(websiteSettings);
+    for (const row of rows) {
+      if (row.sectionKey in defaults) {
+        defaults[row.sectionKey as WebsiteSectionKey] = Boolean(row.isEnabled);
+      }
+    }
+  } catch {
+    // Fallback to enabled defaults before initial table population
+  }
+  return defaults;
+}
+
+export async function isWebsiteSectionEnabled(sectionKey: WebsiteSectionKey): Promise<boolean> {
+  const map = await getWebsiteSettingsMap();
+  return map[sectionKey] !== false;
+}
+
 export async function assertClassAccessForUser(params: {
   userProfile?: typeof profiles.$inferSelect;
   targetClassId: string;
   isPublicSample?: boolean;
+  isFreePreviewLesson?: boolean;
 }): Promise<{ allowed: boolean; statusCode: 200 | 401 | 403; reason?: string }> {
-  const { userProfile, targetClassId, isPublicSample = false } = params;
+  const {
+    userProfile,
+    targetClassId,
+    isPublicSample = false,
+    isFreePreviewLesson = false,
+  } = params;
 
-  if (isPublicSample) {
+  if (isPublicSample || isFreePreviewLesson) {
     return { allowed: true, statusCode: 200 };
   }
 
@@ -252,7 +290,7 @@ export async function assertClassAccessForUser(params: {
     };
   }
 
-  if (userProfile.roleName === 'super_admin' || userProfile.roleName === 'teacher') {
+  if (isStaffRole(userProfile.roleName)) {
     return { allowed: true, statusCode: 200 };
   }
 
@@ -285,17 +323,23 @@ export async function resolveLessonHierarchy(lessonId: string) {
   const [course] = await db.select().from(courses).where(eq(courses.id, chapter.courseId)).limit(1);
   if (!course) return null;
 
-  const [classInfo] = await db.select().from(classes).where(eq(classes.id, course.classId)).limit(1);
-  const [subtopic] = lesson.subtopicId
-    ? await db.select().from(subtopics).where(eq(subtopics.id, lesson.subtopicId)).limit(1)
-    : [];
+  const [classRows, curriculumRows, subtopicRows, videoRows] = await Promise.all([
+    db.select().from(classes).where(eq(classes.id, course.classId)).limit(1),
+    db.select().from(curricula).where(eq(curricula.id, course.curriculumId)).limit(1),
+    lesson.subtopicId
+      ? db.select().from(subtopics).where(eq(subtopics.id, lesson.subtopicId)).limit(1)
+      : Promise.resolve([]),
+    db.select().from(videos).where(eq(videos.lessonId, lesson.id)).limit(1),
+  ]);
 
   return {
     lesson,
-    subtopic: subtopic ?? null,
+    subtopic: subtopicRows[0] ?? null,
     chapter,
     course,
-    classInfo: classInfo ?? null,
+    curriculum: curriculumRows[0] ?? null,
+    classInfo: classRows[0] ?? null,
+    video: videoRows[0] ?? null,
     isPublicSample: course.slug === PUBLIC_SAMPLE_COURSE_SLUG,
   };
 }
@@ -319,9 +363,18 @@ export async function resolveAssessmentHierarchy(assessmentId: string) {
     .where(eq(classes.id, assessment.classId))
     .limit(1);
 
+  const [course] = chapter
+    ? await db.select().from(courses).where(eq(courses.id, chapter.courseId)).limit(1)
+    : [];
+  const [curriculum] = course
+    ? await db.select().from(curricula).where(eq(curricula.id, course.curriculumId)).limit(1)
+    : [];
+
   return {
     assessment,
     chapter: chapter ?? null,
+    course: course ?? null,
+    curriculum: curriculum ?? null,
     classInfo: classInfo ?? null,
   };
 }

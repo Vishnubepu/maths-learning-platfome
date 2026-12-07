@@ -123,7 +123,7 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
   const relevantSubs = activeChild ? activeChild.subscriptions : mySubs;
 
   const activePlan =
-    plans.find((p) => p.classInfo?.gradeNumber === selectedGrade) || plans[0] || null;
+    plans.find((p) => p.classInfo?.gradeNumber === selectedGrade) || null;
 
   const getStatusForClass = (classId: string | null | undefined) => {
     if (!classId) return null;
@@ -254,6 +254,7 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
             const isUnlocked =
               subForGrade?.status === 'ACTIVE' &&
               new Date(subForGrade.expiresAt).getTime() > Date.now();
+            const isUnavailable = !loading && !planForGrade;
             return (
               <button
                 key={grade}
@@ -261,14 +262,18 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
                 onClick={() => setSelectedGrade(grade)}
                 className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   selectedGrade === grade
-                    ? 'bg-[#5269F5] text-white shadow-sm'
+                    ? isUnavailable
+                      ? 'bg-slate-700 text-white shadow-sm'
+                      : 'bg-[#5269F5] text-white shadow-sm'
                     : isUnlocked
                     ? 'bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : isUnavailable
+                    ? 'bg-slate-100 text-slate-400 hover:bg-slate-200/70'
                     : 'bg-white text-slate-700 hover:bg-slate-100'
                 }`}
               >
                 Class {grade}
-                {isUnlocked ? ' · Active' : ''}
+                {isUnlocked ? ' · Active' : isUnavailable ? ' · Private' : ''}
               </button>
             );
           })}
@@ -443,8 +448,28 @@ export const SubscriptionsPage: React.FC<SubscriptionsPageProps> = ({
           </div>
         </section>
       ) : (
-        <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
-          No active plans configured yet. Contact an administrator.
+        <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center space-y-3">
+          <div className="mx-auto inline-flex h-11 w-11 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+            <Lock className="h-5 w-5" />
+          </div>
+          <h2 className="font-display text-lg font-bold text-[#171827]">
+            Class {selectedGrade} Plan Is Currently Private or Unavailable
+          </h2>
+          <p className="mx-auto max-w-md text-xs text-slate-600">
+            {plans.length > 0
+              ? `Subscriptions for Class ${selectedGrade} are currently disabled or set to Private by the academy administrator. Select another available class above.`
+              : 'No active class plans are publicly available right now. Please check back later or contact an administrator.'}
+          </p>
+          {plans.length > 0 && plans[0].classInfo?.gradeNumber && (
+            <button
+              type="button"
+              onClick={() => setSelectedGrade(plans[0].classInfo!.gradeNumber)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#5269F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4157E3]"
+            >
+              View Class {plans[0].classInfo.gradeNumber} Plan
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       )}
 

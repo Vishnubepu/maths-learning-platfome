@@ -9,7 +9,7 @@ interface PublicLayoutProps {
   children: React.ReactNode;
 }
 
-export const VeesSquareLogo: React.FC = () => (
+export const VeesSquareLogo: React.FC<{ dark?: boolean }> = ({ dark = false }) => (
   <span className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0">
     <svg
       width="34"
@@ -20,13 +20,13 @@ export const VeesSquareLogo: React.FC = () => (
       aria-hidden="true"
       className="shrink-0"
     >
-      <rect width="36" height="36" rx="18" fill="#171827" />
+      <rect width="36" height="36" rx="18" fill={dark ? '#EC4899' : '#171827'} />
       <rect x="11" y="11" width="5.5" height="5.5" rx="1.4" fill="#FFFFFF" />
-      <rect x="19.5" y="11" width="5.5" height="5.5" rx="1.4" fill="#5269F5" />
+      <rect x="19.5" y="11" width="5.5" height="5.5" rx="1.4" fill={dark ? '#0B0D14' : '#5269F5'} />
       <rect x="11" y="19.5" width="5.5" height="5.5" rx="1.4" fill="#34D399" />
       <rect x="19.5" y="19.5" width="5.5" height="5.5" rx="1.4" fill="#FFFFFF" />
     </svg>
-    <span className="font-display text-lg font-bold tracking-tight text-[#171827]">
+    <span className={`font-display text-lg font-bold tracking-tight ${dark ? 'text-white' : 'text-[#171827]'}`}>
       Vees Square
     </span>
   </span>
@@ -84,14 +84,14 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
             {/* Zone 2: 4 clean centered text links */}
             <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-8">
               <a
-                href="/courses"
+                href="/subscriptions"
                 onClick={(e) => {
                   e.preventDefault();
-                  go('/courses');
+                  go('/subscriptions');
                 }}
-                className={navLinkClass('/courses')}
+                className={navLinkClass('/subscriptions')}
               >
-                Courses
+                Class Plans
               </a>
               <a
                 href="/how-it-works"
@@ -162,12 +162,12 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
             <div className="md:hidden mt-4 rounded-2xl border border-slate-100 bg-[#F8F8FF] p-4 space-y-3">
               <div className="grid grid-cols-2 gap-2 text-sm">
                 {[
-                  { path: '/courses', label: 'Courses' },
+                  { path: '/subscriptions', label: 'Class Plans' },
+                  { path: '/classes', label: 'Classes 1–10' },
                   { path: '/how-it-works', label: 'How It Works' },
                   { path: '/about', label: 'About Us' },
                   { path: '/contact', label: 'Contact Us' },
-                  { path: '/classes', label: 'Classes 1–10' },
-                  { path: '/subscriptions', label: 'Subscriptions' },
+                  { path: '/faq', label: 'FAQ' },
                 ].map((item) => (
                   <button
                     key={item.path}
@@ -232,11 +232,11 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
             <button type="button" onClick={() => go('/classes')} className="hover:text-[#5269F5] transition-colors">
               Classes 1–10
             </button>
-            <button type="button" onClick={() => go('/courses')} className="hover:text-[#5269F5] transition-colors">
-              Courses
-            </button>
             <button type="button" onClick={() => go('/subscriptions')} className="hover:text-[#5269F5] transition-colors">
-              Subscriptions
+              Class Plans
+            </button>
+            <button type="button" onClick={() => go('/how-it-works')} className="hover:text-[#5269F5] transition-colors">
+              How It Works
             </button>
             <button type="button" onClick={() => go('/faq')} className="hover:text-[#5269F5] transition-colors">
               FAQ
